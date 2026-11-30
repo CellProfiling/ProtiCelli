@@ -265,6 +265,11 @@ def read_image_plane(path: str | Path, plane_index: int) -> np.ndarray:
     return read_tiff_plane(path, plane_index) if suffix in {".tif", ".tiff"} else read_raster_plane(path, plane_index)
 
 
+def _is_count_plane(plane: np.ndarray) -> bool:
+    """Whether a plane holds 8- or 16-bit unsigned raw counts (in either byte order)."""
+    return plane.dtype.kind == "u" and plane.dtype.itemsize in (1, 2)
+
+
 def prepare_reference_channels(
     channels: dict[str, np.ndarray],
     *,
@@ -280,21 +285,37 @@ def prepare_reference_channels(
     When requested, the package's :class:`ImageNormalizer` is applied after
     resampling, cropping, and padding. A zero protein plane is inserted so its
     four-channel convention remains ``[MT, protein, nucleus, ER]``.
+
+    The manifest records ``source_bit_depth``: 8 or 16, the widest mapped
+    plane when every plane is uint8/uint16, otherwise None. Resampling turns
+    raw counts into float32, so an unnormalized reference must be read as raw
+    counts of that depth. Without normalization the planes must therefore all
+    be uint8, all uint16 or all floating point.
     """
 
     missing = [key for key in CHANNEL_KEYS if key not in channels]
     if missing:
         raise ImageValidationError(f"Missing channel mapping: {', '.join(missing)}.")
     planes = [np.asarray(channels[key]) for key in CHANNEL_KEYS]
-    source_depth = (max(plane.dtype.itemsize * 8 for plane in planes)
-                    if all(plane.dtype in (np.dtype('uint8'), np.dtype('uint16')) for plane in planes)
-                    else None)
+    count_planes = [_is_count_plane(plane) for plane in planes]
+    source_depth = max(plane.dtype.itemsize * 8 for plane in planes) if all(count_planes) else None
     if any(plane.ndim != 2 for plane in planes):
         raise ImageValidationError("Every mapped channel must be a 2D image plane.")
     if len({plane.shape for plane in planes}) != 1:
         raise ImageValidationError("Mapped landmark channels must have identical dimensions.")
     if not np.isfinite(planes).all():
         raise ImageValidationError("A mapped channel contains NaN or infinite values.")
+    one_depth = all(count_planes) and len({plane.dtype.itemsize for plane in planes}) == 1
+    if not normalize and not (one_depth or all(plane.dtype.kind == "f" for plane in planes)):
+        # Inference reads uint8/uint16 planes as raw counts of one bit depth and floats as unit-range or
+        # normalized values. Anything else has no single reading: an 8-bit plane among 16-bit ones would read as
+        # nearly black, and other integers (once resampled) or counts mixed with floats would reach inference as
+        # float32 counts read as already normalized.
+        names = ", ".join(sorted({plane.dtype.name for plane in planes}))
+        raise ImageValidationError(
+            f"Without normalization, map planes of one kind: all uint8, all uint16 or all floating point (got "
+            f"{names}). Otherwise enable ProtiCelli normalization and choose the 8- or 16-bit acquisition depth."
+        )
 
     original_shape = tuple(int(value) for value in planes[0].shape)
     transformed = planes
@@ -361,7 +382,8 @@ def prepare_reference_channels(
             raise ImageValidationError("Normalization bit depth must be 8 or 16.")
         if normalization_bit_depth is None:
             if source_depth is None:
-                raise ImageValidationError("Choose 8- or 16-bit acquisition depth for floating-point raw counts.")
+                raise ImageValidationError("Choose 8- or 16-bit acquisition depth for planes that are not "
+                                           "uint8/uint16.")
             bit_depth = source_depth
             bit_depth_source = "auto"
         else:
@@ -400,6 +422,7 @@ def prepare_reference_channels(
         }
     manifest = {
         "original_shape": list(original_shape),
+        "source_bit_depth": source_depth,
         "resampled": bool(resample),
         "source_pixel_size_um": float(pixel_size_um),
         "effective_pixel_size_um": effective_pixel_size,

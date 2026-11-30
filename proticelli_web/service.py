@@ -42,6 +42,33 @@ def _json_dump(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
 
 
+class UnreadableInputError(ValueError):
+    """Raised when inference cannot read a stored input correctly."""
+
+
+def _conditioning_range(preprocessing: dict[str, Any]) -> tuple[str, int | None]:
+    """Return the ``(input_range, bit_depth)`` for inference on a stored input.
+
+    Normalized inputs are read as ``"normalized"``. Unnormalized inputs mapped
+    from uint8/uint16 planes hold raw counts of that depth, even after
+    resampling made them float32, which ``"auto"`` would read as already
+    normalized. Resampled, unnormalized inputs prepared before
+    ``source_bit_depth`` was recorded are refused, whether their planes held
+    counts or floats, because their records cannot tell the two apart.
+    Anything else (canonical TIFFs, float planes) stays ``"auto"``.
+    """
+    if preprocessing.get("normalization", {}).get("applied"):
+        return "normalized", None
+    if (preprocessing.get("mode") == "mapped_image_planes" and preprocessing.get("resampled")
+            and "source_bit_depth" not in preprocessing):
+        raise UnreadableInputError("This input was resampled before its acquisition bit depth was recorded, so "
+                                   "it cannot be read safely. Upload and map its source images again to run it.")
+    depth = preprocessing.get("source_bit_depth")
+    if depth in (8, 16):
+        return "raw", depth
+    return "auto", None
+
+
 @dataclass
 class InputRecord:
     id: str
@@ -511,6 +538,12 @@ class JobManager:
                 event.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
+    def validate_input(self, input_id: str) -> InputRecord:
+        """Return the input record; raise KeyError if unknown, UnreadableInputError if it is unreadable."""
+        record = self.inputs.get(input_id)
+        _conditioning_range(record.preprocessing or {})
+        return record
+
     def submit(
         self,
         *,
@@ -524,7 +557,7 @@ class JobManager:
         pixel_size_um: float,
         dtype: str = "float32",
     ) -> dict[str, Any]:
-        input_record = self.inputs.get(input_id)
+        input_record = self.validate_input(input_id)
         job_id = uuid.uuid4().hex
         record: dict[str, Any] = {
             "id": job_id,
@@ -576,6 +609,7 @@ class JobManager:
             )
             request = job["request"]
             reference = self.inputs.array(job["input"]["id"])
+            input_range, bit_depth = _conditioning_range(job["input"].get("preprocessing", {}))
             output = self.engine.generate(
                 reference=reference,
                 protein=request["protein"],
@@ -586,8 +620,8 @@ class JobManager:
                 progress=lambda value, message: self._progress(job_id, value, message),
                 cancel_check=self._cancel_events[job_id].is_set,
                 dtype=request.get("dtype", "float32"),
-                input_range=("normalized" if job["input"].get("preprocessing", {})
-                             .get("normalization", {}).get("applied") else "auto"),
+                input_range=input_range,
+                bit_depth=bit_depth,
             )
             if self._cancel_events[job_id].is_set():
                 raise InterruptedError("Inference cancelled")
@@ -631,6 +665,8 @@ class JobManager:
                 "conditioning": {
                     "protein": request["protein"],
                     "cell_line": request["cell_line"],
+                    "input_range": input_range,
+                    "bit_depth": bit_depth,
                 },
                 "sampling": {
                     "num_samples": request["num_samples"],

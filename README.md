@@ -236,6 +236,12 @@ reference channels. Bit depth can be auto-detected or fixed to 8/16-bit. The
 normalizer parameters, effective bit depth, four channel gains, and output
 range are recorded in the input and export manifests. This scientific
 preprocessing changes the model input and is separate from display-only LUTs.
+Without normalization, the mapped planes must be all uint8, all uint16 or all
+floating point. Count planes are then read at inference as raw counts of their
+bit depth, including after resampling (`source_bit_depth` in the input
+manifest; the export manifest's `conditioning` records the `input_range` and
+`bit_depth` used). Other integer types, mixed bit depths, or counts mixed with
+floats need normalization with a chosen bit depth.
 The original direct 3-channel `[microtubules, nucleus, ER]`
 and 4-channel `[microtubules, protein, nucleus, ER]` upload API remains
 available. Viewer brightness, contrast, min/max windows, visibility, and

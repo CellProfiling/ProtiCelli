@@ -23,6 +23,7 @@ from .inference import create_engine, real_assets_ready
 from .service import (
     InputStore,
     JobManager,
+    UnreadableInputError,
     UploadStore,
     WorkspaceRunStore,
     default_data_dir,
@@ -368,6 +369,7 @@ def create_app() -> FastAPI:
         if payload.cell_line and payload.cell_line not in cell_lines:
             raise HTTPException(422, "Cell line is not in the ProtiCelli vocabulary")
         try:
+            jobs.validate_input(payload.input_id)  # refuse an unreadable input before binding the run to it
             run = workspaces.get(payload.run_id)
             if run["input_id"] is None:
                 run = workspaces.update(payload.run_id, input_id=payload.input_id)
@@ -378,6 +380,8 @@ def create_app() -> FastAPI:
             return jobs.submit(**values)
         except KeyError as exc:
             raise HTTPException(404, "Run or input not found") from exc
+        except UnreadableInputError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.get("/api/jobs")
     def list_jobs(run_id: str | None = Query(default=None)) -> dict:
