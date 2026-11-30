@@ -233,13 +233,16 @@ class BackgroundRemover:
     returned unchanged; an all-zero protein placeholder therefore stays zero.
     See ``proticelli/data/background.py`` for the algorithm and its limits.
 
-    Apply it to raw counts (0 = no signal) **before** ``ImageNormalizer``,
-    cropping and padding. Estimate on the whole field of view rather than on a
-    cell-centred crop, and call it once per imaging tile for stitched fields,
-    since tiles can carry different offsets. Mark zero padding with ``valid``:
-    otherwise its zeros make the channel count as already black. The output is
-    float32 counts: normalize it with ``ImageNormalizer`` (not with
-    ``input_range="auto"``, which reads float values above 1 as normalized).
+    Apply it to raw counts (0 = no signal) **before** ``ImageNormalizer``, on
+    the single-cell crop the model will see. If the crop is zero-padded,
+    estimate the unpadded part on its own (counted in, the padding's zeros
+    make the channel count as already black; masked with ``valid``, it still
+    sizes the blocks from the whole canvas). A crop mostly filled with cells
+    leaves few gaps to estimate from and can be over-subtracted, by up to
+    about 10 % of the cell signal in tests and more for very dim cells (see the
+    README's limits). The output is float32 counts: normalize it with
+    ``ImageNormalizer`` (not with ``input_range="auto"``, which reads float
+    values above 1 as normalized).
 
     ``fit`` is a no-op kept for API consistency; the background is estimated
     per image inside ``transform``.

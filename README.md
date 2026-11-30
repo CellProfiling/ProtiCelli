@@ -229,7 +229,18 @@ After mapping, a composite field-of-view preview provides a draggable, fixed
 512 × 512 checkpoint window. The window can extend past large, native-size, or
 smaller source images; out-of-bounds regions receive zero padding. Optional
 pixel-size resampling, crop coordinates, and per-edge padding are recorded in
-the input and export manifests. After choosing the crop, **Normalize cropped
+the input and export manifests. After choosing the crop, **Remove background
+from cropped image** optionally applies the package's
+[`BackgroundRemover`](#backgroundremover--remove-the-background) to the
+512 × 512 crop, the single-cell input the model sees, before any
+normalization. When the image fills only part of the crop (a small image, or a
+window reaching past an edge), the background is estimated on that part alone,
+so the zero padding neither enters the estimate nor sizes its blocks. The
+remover's settings and, per channel, the median of the background surface
+subtracted, the chosen background shape, the first estimate's level and noise
+width, and any final-check adjustment are recorded in the input and export
+manifests.
+**Normalize cropped
 image with ProtiCelli** optionally applies the package's `ImageNormalizer` to a
 temporary `[microtubules, protein=0, nucleus, ER]` stack, then retains the three
 reference channels. Bit depth can be auto-detected or fixed to 8/16-bit. The
@@ -238,10 +249,11 @@ range are recorded in the input and export manifests. This scientific
 preprocessing changes the model input and is separate from display-only LUTs.
 Without normalization, the mapped planes must be all uint8, all uint16 or all
 floating point. Count planes are then read at inference as raw counts of their
-bit depth, including after resampling (`source_bit_depth` in the input
-manifest; the export manifest's `conditioning` records the `input_range` and
-`bit_depth` used). Other integer types, mixed bit depths, or counts mixed with
-floats need normalization with a chosen bit depth.
+bit depth, including after resampling or background removal
+(`source_bit_depth` in the input manifest; the export manifest's
+`conditioning` records the `input_range` and `bit_depth` used). Other integer
+types, mixed bit depths, or counts mixed with floats need normalization with a
+chosen bit depth.
 The original direct 3-channel `[microtubules, nucleus, ER]`
 and 4-channel `[microtubules, protein, nucleus, ER]` upload API remains
 available. Viewer brightness, contrast, min/max windows, visibility, and
@@ -396,7 +408,7 @@ from proticelli.data import BackgroundRemover
 clean = BackgroundRemover().transform(stack)   # raw counts in, float32 counts out
 ```
 
-Run it on the whole field of view (per imaging tile for stitched fields), before cropping or padding, then normalize `clean` with `ImageNormalizer` instead of `stack`. `clean` is float32 counts, so do not pass it to prediction or training with `input_range="auto"`, which reads float values above 1 as already normalized. See [`BackgroundRemover`](#backgroundremover--remove-the-background).
+Run it on the raw counts of the single-cell crop you give the model, as the GUI does. If the crop is zero-padded, estimate the unpadded part as its own array and put the result back into the padded canvas, as the GUI does: counted in, the padding's exact zeros make the channels count as already black, and masking it with `valid` still sizes the blocks from the whole canvas (see **Tiles** under Limits). Then normalize `clean` with `ImageNormalizer` instead of `stack`. `clean` is float32 counts, so do not pass it to prediction or training with `input_range="auto"`, which reads float values above 1 as already normalized. See [`BackgroundRemover`](#backgroundremover--remove-the-background).
 
 The model consumes conditioning on a nominal `[-1, 1]` scale. Use `ImageNormalizer` on raw stacks,
 then pass `input_range="normalized"` to prediction so an all-positive normalized
@@ -903,10 +915,10 @@ The output never exceeds the input cast to float32. Apply it to raw counts befor
 - **Processed images.** Detection assumes pixel noise that is independent between pixels, as in raw camera counts. Resampled (especially cubic or Lanczos), deconvolved or denoised images get lower estimates; ringing can lower them substantially.
 - **Dark debris** below the background can pull the estimate down around it, or across the field if it covers more than about 1% of the field.
 - **Tiles.** Estimate each tile of a stitched field as its own array. Marking a tile with `valid` inside a larger canvas sizes the blocks from the canvas and can leave the tile without a fitted surface.
-- **Confluent fields.** Here the background is estimated from the gaps between cells. Where gaps are few (only a few small gaps, or few gaps near field corners and edges over uneven illumination), it can stay over-subtracted locally, by an amount that grows with the cells' brightness (a few noise widths in tests). A weakly stained channel whose own gaps are too few to resolve can likewise stay slightly high.
+- **Crops filled with cells.** Here the background is estimated from the gaps between cells. Where gaps are few (only a few small gaps, or few gaps near the crop's corners and edges over uneven illumination), it can stay over-subtracted locally, by an amount that grows with the cells' brightness (a few noise widths in tests). A weakly stained channel whose own gaps are too few to resolve can likewise stay slightly high. On 512 × 512 crops with a known background, where cells covered about three quarters of the crop, up to 10% of the cell signal was removed beyond the true background (95th percentile), more for very dim cells whose signal is close to the noise. Where the cells themselves form a smooth layer with no visible gaps, that layer can be taken for background and removed (in one synthetic test, by up to 1.5 times the true background). Both remove too much rather than too little. When almost no background is visible, the channel's 2nd percentile is used instead: on HPA field tiles at about 75% cell cover the median error was about 20% of the true background's maximum (observed after the benchmark's rules had been fixed, so outside its pre-set comparison).
 - **Gradients on sparse, low-noise fields.** When a constant or plane is too stiff for the background (a curved or strong gradient), the parts of the field where the background dips can lie clearly below it and pass for gaps between confluent cells. The background is then re-estimated from them, often as a flat level, which leaves 20 to 50% of the gradient in place. The channel's info then shows `adjustment == "refit_below"`, with the first shape in `initial_model`.
 
-**How well it works.** We tested it on 3,360 channel images with a known background. The data were real HPA cells with added offsets, gradients, vignetting, haze or glow, plus Poisson and camera noise, at bright and dim signal, as integer and float counts. On the images with added background, its background error was less than half that of a 2nd-percentile subtraction (median 3% against 8% of the cells' 99th-percentile intensity). After normalization, its images also agreed better with the ideal ones: Pearson r was at least 0.74 in 90% of images, against 0.58. Images with a clean black background were left unchanged in 96% of cases.
+**How well it works.** We tested it on 3,360 channel images with a known background. The data were real HPA cells with added offsets, gradients, vignetting, haze or glow, plus Poisson and camera noise, at bright and dim signal, as integer and float counts. On the images with added background, its background error was less than half that of a 2nd-percentile subtraction (median 3% against 8% of the cells' 99th-percentile intensity). After normalization, its images also agreed better with the ideal ones: Pearson r was at least 0.74 in 90% of images, against 0.58. Images with a clean black background were left unchanged in 96% of cases. On 512 × 512 crops (87 crops of 11 image types: real cell content with its floor removed, plus haze and a known added background, at about 40% and 75% cell cover), the median background error was 0.3% of the true background's maximum, against 28% for a 2nd-percentile subtraction. This is a different scale from the figures above, which are shares of the cells' intensity, so the two are not directly comparable.
 
 We also checked what matters downstream, with rules fixed before the run: ProtiCelli's predictions on five real datasets (HPA, KOLF, a hazy widefield platform, and confocal Caco-2 z-slices and maximum projections; 2,600 generations). Compared with no background removal and with a 2nd-percentile subtraction, the agreement of the predicted with the real protein stain (Pearson r) never dropped meaningfully on any dataset: the 95% lower bound of the median change was -0.006 or higher everywhere. On these datasets, background removal changed predictions very little.
 
@@ -927,7 +939,7 @@ We also checked what matters downstream, with rules fixed before the run: ProtiC
 
 `estimate` returns the background and, per image (a list of dicts for a batch), a dict with `channels` and `background_mask` (`[H, W]`, the pixels used as background). Each `channels` entry holds `model` (`"constant"`, `"plane"`, `"quadratic"`, `"mesh"`; `"black"` = left unchanged; `"skipped"` = not selected; `"scarce_p2"` = no usable background, 2nd percentile used; `"empty"` = no valid pixel), the background `level` and noise width `sigma`, `background_fraction`, and the diagnostics `capped_fraction`, `anchor_shift`, `below_fraction` and `adjustment` (`None`, `"refit_below"` or `"lowered_locally"`). After `"refit_below"`, `model` is the re-estimated shape and `initial_model` the first one; `level`, `sigma`, `capped_fraction`, `anchor_shift` and `background_mask` describe the estimate before that final check. Entries of `"black"`, `"skipped"`, `"empty"` and `"scarce_p2"` channels carry only `model`, `level`, `sigma` and `background_fraction` (`"scarce_p2"` also `texture_ratio`). Results are deterministic for a given image and channel order; reordering the channels can change them, in a weak channel by up to a few noise widths. Drop `background_mask` before saving the info as JSON.
 
-Run it on the whole field of view rather than a cell-centred crop, which is mostly cell. For stitched fields, call `transform` once per imaging tile, since tiles can carry different offsets.
+Run it on the single-cell crop the model will see, as the GUI does with its 512 × 512 crop. A crop mostly filled with cells leaves few gaps to estimate from; see **Crops filled with cells** under Limits.
 
 ---
 

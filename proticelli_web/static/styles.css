@@ -551,6 +551,7 @@ main { padding: 22px; }
 .preprocess-grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 12px; align-items: end; }
 .check-field { display: flex; align-items: center; gap: 8px; min-height: 40px; margin-top: 14px; color: #655b52; font-size: 10px; }
 .check-field input { accent-color: #96662f; }
+.check-field.full-row { grid-column: 1 / -1; margin-top: 0; }
 .normalization-note { margin: 6px 2px 14px; color: #7f7469; font-size: 9px; line-height: 1.5; }
 .channel-mapper > .primary-button { max-width: 260px; margin-left: auto; }
 .runtime-details { display: grid; grid-template-columns: max-content 1fr; gap: 8px 18px; margin: 20px 0; padding: 14px; border-radius: 10px; background: #f1e9dc; }

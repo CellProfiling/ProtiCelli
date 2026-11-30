@@ -89,6 +89,7 @@
     centerCrop: $("#centerCrop"),
     uploadPixelSize: $("#uploadPixelSize"),
     uploadResample: $("#uploadResample"),
+    uploadRemoveBackground: $("#uploadRemoveBackground"),
     uploadNormalize: $("#uploadNormalize"),
     normalizationBitDepth: $("#normalizationBitDepth"),
     prepareInput: $("#prepareInput"),
@@ -498,8 +499,13 @@
     loaded.forEach((layer) => state.layers.set(layer.key, layer));
     state.activeLayer = "microtubules";
     elements.inputName.textContent = record.name;
-    const normalized = Boolean(record.preprocessing?.normalization?.applied);
-    elements.inputMeta.textContent = `${record.shape[1]} × ${record.shape[0]} · ${record.dtype}${normalized ? " · ProtiCelli normalized" : ""} · SHA ${record.sha256.slice(0, 8)}`;
+    elements.inputMeta.textContent = [
+      `${record.shape[1]} × ${record.shape[0]}`,
+      record.dtype,
+      record.preprocessing?.background_removal?.applied ? "background removed" : null,
+      record.preprocessing?.normalization?.applied ? "ProtiCelli normalized" : null,
+      `SHA ${record.sha256.slice(0, 8)}`,
+    ].filter(Boolean).join(" · ");
     elements.openUpload.classList.add("loaded");
     $(".input-icon", elements.openUpload).textContent = "✓";
     elements.pixelType.textContent = record.dtype;
@@ -803,6 +809,7 @@
           resample: elements.uploadResample.checked,
           crop_x: state.crop.x,
           crop_y: state.crop.y,
+          remove_background: elements.uploadRemoveBackground.checked,
           normalize: elements.uploadNormalize.checked,
           normalization_bit_depth: elements.uploadNormalize.checked && elements.normalizationBitDepth.value !== "auto"
             ? Number(elements.normalizationBitDepth.value)
@@ -812,9 +819,12 @@
       await setInput(record);
       elements.pixelSizeInput.value = record.preprocessing?.effective_pixel_size_um || elements.uploadPixelSize.value;
       elements.uploadDialog.close();
-      notify(record.preprocessing?.normalization?.applied
-        ? "Mapped channels are cropped and ProtiCelli-normalized"
-        : "Mapped landmark channels are ready");
+      const removed = Boolean(record.preprocessing?.background_removal?.applied);
+      const normalized = Boolean(record.preprocessing?.normalization?.applied);
+      notify(removed && normalized ? "Mapped channels are cropped, background-removed and ProtiCelli-normalized"
+        : removed ? "Mapped channels are cropped and background-removed"
+          : normalized ? "Mapped channels are cropped and ProtiCelli-normalized"
+            : "Mapped landmark channels are ready");
     } catch (error) {
       elements.uploadStatus.classList.add("error");
       elements.uploadStatus.textContent = error.message;

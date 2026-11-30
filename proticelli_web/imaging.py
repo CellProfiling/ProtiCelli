@@ -270,6 +270,27 @@ def _is_count_plane(plane: np.ndarray) -> bool:
     return plane.dtype.kind == "u" and plane.dtype.itemsize in (1, 2)
 
 
+_BACKGROUND_SUMMARY_KEYS = ("model", "initial_model", "adjustment", "level", "sigma", "background_fraction")
+
+
+def _background_summary(entry: dict[str, Any], background: np.ndarray) -> dict[str, Any]:
+    """Return the manifest's JSON-safe subset of one BackgroundRemover channel entry (non-finite -> None).
+
+    Adds ``removed_median``, the median of the background surface subtracted from the channel.
+    """
+    summary = {}
+    for key in _BACKGROUND_SUMMARY_KEYS:
+        if key in entry:
+            value = entry[key]
+            if isinstance(value, (float, np.floating)):
+                value = float(value) if np.isfinite(value) else None
+            summary[key] = value
+    # `level` is the remover's first consensus estimate; after a final-check re-estimate the surface actually
+    # subtracted can differ a lot. (Pixels clamped at 0 lose less than this surface.)
+    summary["removed_median"] = float(np.median(background))
+    return summary
+
+
 def prepare_reference_channels(
     channels: dict[str, np.ndarray],
     *,
@@ -277,20 +298,25 @@ def prepare_reference_channels(
     resample: bool,
     crop_x: int | None = None,
     crop_y: int | None = None,
+    remove_background: bool = False,
     normalize: bool = False,
     normalization_bit_depth: int | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Assemble mapped planes into the checkpoint's canonical 512px input.
 
-    When requested, the package's :class:`ImageNormalizer` is applied after
-    resampling, cropping, and padding. A zero protein plane is inserted so its
-    four-channel convention remains ``[MT, protein, nucleus, ER]``.
+    When requested, the package's :class:`BackgroundRemover` removes the
+    background of the 512 × 512 crop, the single-cell input the model sees
+    (after resampling and cropping; estimated on the image part of the crop
+    alone, so the padding stays out), and then the package's
+    :class:`ImageNormalizer` is applied. A
+    zero protein plane is inserted for normalization so its four-channel
+    convention remains ``[MT, protein, nucleus, ER]``.
 
     The manifest records ``source_bit_depth``: 8 or 16, the widest mapped
-    plane when every plane is uint8/uint16, otherwise None. Resampling turns
-    raw counts into float32, so an unnormalized reference must be read as raw
-    counts of that depth. Without normalization the planes must therefore all
-    be uint8, all uint16 or all floating point.
+    plane when every plane is uint8/uint16, otherwise None. Resampling and
+    background removal turn raw counts into float32, so an unnormalized
+    reference must be read as raw counts of that depth. Without normalization
+    the planes must therefore all be uint8, all uint16 or all floating point.
     """
 
     missing = [key for key in CHANNEL_KEYS if key not in channels]
@@ -367,6 +393,43 @@ def prepare_reference_channels(
         "right": max(0, x + MODEL_IMAGE_SIZE - width),
         "bottom": max(0, y + MODEL_IMAGE_SIZE - height),
     }
+    background_removal: dict[str, Any] = {
+        "applied": False,
+        "method": "BackgroundRemover",
+        "stage": "after_crop",
+    }
+    if remove_background:
+        if float(array.min()) < 0:
+            raise ImageValidationError(
+                "Background removal expects non-negative raw intensities; this image has negative values "
+                "(for example, it is already normalized). Disable background removal for it."
+            )
+        from proticelli.data import BackgroundRemover
+
+        # Estimated on the image part of the crop as its own array. The zero padding stays out: counted in, its
+        # exact zeros would make every channel look already black (>= 1 % zeros); masked out with valid, it would
+        # still size the blocks from the 512 canvas, too few for a small image's uneven background.
+        window = (slice(target_y0, target_y1), slice(target_x0, target_x1))
+        remover = BackgroundRemover()
+        background, info = remover.estimate(array[window])
+        # BackgroundRemover.transform, inlined because it does not return info: float32, clamped at 0, <= input.
+        cleaned = np.zeros(array.shape, dtype=np.float32)  # the padding stays 0
+        cleaned[window] = np.maximum(np.subtract(array[window], background, dtype=np.float32), 0.0)
+        array = cleaned
+        background_removal = {
+            "applied": True,
+            "method": "BackgroundRemover",
+            "stage": "after_crop",
+            "parameters": {
+                "model": remover.model,
+                "zero_fraction": remover.zero_fraction,
+                "block_size": remover.block_size,
+            },
+            "channels": {
+                key: _background_summary(entry, background[..., index])
+                for index, (key, entry) in enumerate(zip(CHANNEL_KEYS, info["channels"]))
+            },
+        }
     normalization: dict[str, Any] = {
         "applied": False,
         "method": "ImageNormalizer",
@@ -434,6 +497,7 @@ def prepare_reference_channels(
             "height": MODEL_IMAGE_SIZE,
             "padding": padding,
         },
+        "background_removal": background_removal,
         "normalization": normalization,
     }
     return array, manifest

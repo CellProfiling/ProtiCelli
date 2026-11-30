@@ -51,10 +51,10 @@ def _conditioning_range(preprocessing: dict[str, Any]) -> tuple[str, int | None]
 
     Normalized inputs are read as ``"normalized"``. Unnormalized inputs mapped
     from uint8/uint16 planes hold raw counts of that depth, even after
-    resampling made them float32, which ``"auto"`` would read as already
-    normalized. Resampled, unnormalized inputs prepared before
-    ``source_bit_depth`` was recorded are refused, whether their planes held
-    counts or floats, because their records cannot tell the two apart.
+    resampling or background removal made them float32, which ``"auto"``
+    would read as already normalized. Resampled, unnormalized inputs prepared
+    before ``source_bit_depth`` was recorded are refused, whether their planes
+    held counts or floats, because their records cannot tell the two apart.
     Anything else (canonical TIFFs, float planes) stays ``"auto"``.
     """
     if preprocessing.get("normalization", {}).get("applied"):
@@ -296,6 +296,7 @@ class UploadStore:
         resample: bool,
         crop_x: int | None,
         crop_y: int | None,
+        remove_background: bool = False,
         normalize: bool = False,
         normalization_bit_depth: int | None = None,
     ) -> InputRecord:
@@ -323,6 +324,7 @@ class UploadStore:
             resample=resample,
             crop_x=crop_x,
             crop_y=crop_y,
+            remove_background=remove_background,
             normalize=normalize,
             normalization_bit_depth=normalization_bit_depth,
         )

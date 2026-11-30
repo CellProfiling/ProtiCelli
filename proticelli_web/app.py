@@ -60,6 +60,7 @@ class AssembleInputRequest(BaseModel):
     resample: bool = False
     crop_x: int | None = None
     crop_y: int | None = None
+    remove_background: bool = False
     normalize: bool = False
     normalization_bit_depth: Literal[8, 16] | None = None
 
@@ -327,6 +328,7 @@ def create_app() -> FastAPI:
                 resample=payload.resample,
                 crop_x=payload.crop_x,
                 crop_y=payload.crop_y,
+                remove_background=payload.remove_background,
                 normalize=payload.normalize,
                 normalization_bit_depth=payload.normalization_bit_depth,
             ).public()

@@ -20,11 +20,13 @@ from pathlib import Path
 import numpy as np
 import tifffile
 from PIL import Image
+from scipy import ndimage
 
 from proticelli.data.preprocessing import _normalize_image_range
 from proticelli_web.inference import RealInferenceEngine
 from proticelli_web.service import InputStore, JobManager, UnreadableInputError, UploadStore
 from tests.test_core_regressions import prediction_boundaries
+from tests.test_web_imaging import ROLES, offset_cells
 
 MAPPING = {role: {"file_index": 0, "plane_index": index}
            for index, role in enumerate(("microtubules", "nucleus", "er"))}
@@ -242,6 +244,32 @@ class RealEngineConditioningTests(unittest.TestCase):
         restored = self._strip_source_depth(record)
         with self.assertRaisesRegex(UnreadableInputError, "Upload and map its source images again"):
             self.condition(record.id, inputs=restored)
+
+    def test_crop_level_background_removal_reaches_the_model(self):
+        # Upload -> assemble with background removal on the crop -> job, through the real engine. The planes are a
+        # 300-count offset (Poisson width about 17) plus cells with 2000 extra counts. Without normalization the
+        # model must see black between the cells (-1, up to the residual noise) and the cells at their own counts,
+        # 2 * 2000 / 65535 - 1. With normalization the removed offset must stay removed (gaps at -1), whereas
+        # normalization alone keeps it as a grey floor well above -1.
+        planes, cells = offset_cells(512)
+        upload = [("cells.tiff", tiff_bytes(np.stack([planes[role] for role in ROLES])))]
+        gaps = ~ndimage.binary_dilation(cells, iterations=3)
+        outcomes = {}
+        for remove, normalize in ((True, False), (True, True), (False, True)):
+            record = self.assemble(upload, pixel_size_um=0.1067, resample=False, remove_background=remove,
+                                   normalize=normalize)
+            job, conditioning = self.condition(record.id)
+            self.assert_succeeded(job, conditioning)
+            self.assertEqual(job["input"]["preprocessing"]["background_removal"]["applied"], remove)
+            outcomes[remove, normalize] = conditioning
+        raw = outcomes[True, False]
+        for channel in range(3):
+            with self.subTest(channel=channel):
+                self.assertLess(float(np.median(raw[channel][gaps])), raw_conditioning(0.5 * np.sqrt(300), 16))
+                self.assertAlmostEqual(float(raw[channel][cells].mean()), raw_conditioning(2000, 16),
+                                       delta=2 * 0.02 * 2000 / 65535)  # 2 % of the 2000 cell counts, on [-1, 1]
+                self.assertLess(float(np.median(outcomes[True, True][channel][gaps])), -0.99)
+                self.assertGreater(float(np.median(outcomes[False, True][channel][gaps])), -0.9)
 
 
 if __name__ == "__main__":
