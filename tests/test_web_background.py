@@ -1,4 +1,4 @@
-"""Crop-level background removal: per-channel provenance, padding geometry and the HTTP flag.
+"""Background removal in the GUI: per-channel provenance, padding geometry and the HTTP flag.
 
 Expected values come from how the synthetic planes are generated (known per-channel offsets, known cell mask,
 known padding of a centred non-square image), not from the code under test.

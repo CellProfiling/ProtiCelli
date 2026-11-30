@@ -552,13 +552,21 @@
   function cropTargetShape(sourceWidth, sourceHeight) {
     const pixelSize = Number(elements.uploadPixelSize.value);
     const nativePixelSize = state.config?.native_pixel_size_um || 0.1067;
-    const scale = elements.uploadResample.checked && Number.isFinite(pixelSize) && pixelSize > 0
+    // ResolutionResampler leaves pixel sizes within np.isclose(atol=1e-3) of native unchanged; so does the server.
+    const nearNative = Math.abs(pixelSize - nativePixelSize) <= 1e-3 + 1e-5 * nativePixelSize;
+    const scale = elements.uploadResample.checked && Number.isFinite(pixelSize) && pixelSize > 0 && !nearNative
       ? pixelSize / nativePixelSize
       : 1;
     return {
-      width: Math.max(1, Math.round(sourceWidth * scale)),
-      height: Math.max(1, Math.round(sourceHeight * scale)),
+      width: Math.max(1, roundHalfToEven(sourceWidth * scale)),
+      height: Math.max(1, roundHalfToEven(sourceHeight * scale)),
     };
+  }
+
+  function roundHalfToEven(value) {
+    // Python's round(), which the server and ResolutionResampler use; Math.round would take 150.5 to 151, not 150.
+    const nearest = Math.round(value);
+    return Math.abs(nearest - value) === 0.5 && nearest % 2 !== 0 ? nearest - 1 : nearest;
   }
 
   function clampCropWindow() {
@@ -567,9 +575,14 @@
     state.crop.y = Math.max(-half, Math.min(state.crop.targetHeight - half, Math.round(state.crop.y)));
   }
 
+  function centeredOffset(length) {
+    // As center_crop_or_pad (and the server's default): an odd margin puts its extra pixel after the image.
+    return length >= 512 ? Math.floor((length - 512) / 2) : -Math.floor((512 - length) / 2);
+  }
+
   function centerCropWindow() {
-    state.crop.x = Math.floor((state.crop.targetWidth - 512) / 2);
-    state.crop.y = Math.floor((state.crop.targetHeight - 512) / 2);
+    state.crop.x = centeredOffset(state.crop.targetWidth);
+    state.crop.y = centeredOffset(state.crop.targetHeight);
     clampCropWindow();
     drawCropSelector();
   }

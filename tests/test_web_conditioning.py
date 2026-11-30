@@ -21,6 +21,7 @@ import numpy as np
 import tifffile
 from PIL import Image
 from scipy import ndimage
+from skimage.transform import resize
 
 from proticelli.data.preprocessing import _normalize_image_range
 from proticelli_web.inference import RealInferenceEngine
@@ -270,6 +271,31 @@ class RealEngineConditioningTests(unittest.TestCase):
                                        delta=2 * 0.02 * 2000 / 65535)  # 2 % of the 2000 cell counts, on [-1, 1]
                 self.assertLess(float(np.median(outcomes[True, True][channel][gaps])), -0.99)
                 self.assertGreater(float(np.median(outcomes[False, True][channel][gaps])), -0.9)
+
+    def test_background_removed_before_resampling_conditions_at_the_source_depth(self):
+        # 600 x 600 uint16 planes at 0.08 um shrink to 450 x 450 (31 px of padding). With the background removed
+        # before resampling, the stored float32 counts must condition the model as 16-bit counts, 2 v / 65535 - 1,
+        # everywhere (padding 0 -> -1): gaps at about -1, cells at about 2 * 2000 / 65535 - 1. "auto" would pass
+        # values above 1 through unscaled.
+        planes, cells = offset_cells(600)
+        record = self.assemble([("cells.tiff", tiff_bytes(np.stack([planes[role] for role in ROLES])))],
+                               resample=True, remove_background=True)
+        self.assertEqual(record.preprocessing["source_bit_depth"], 16)
+        stored = self.inputs.array(record.id)
+        job, conditioning = self.condition(record.id)
+        self.assert_succeeded(job, conditioning)
+        np.testing.assert_allclose(conditioning, np.moveaxis(2.0 * stored.astype(np.float64) / 65535 - 1, -1, 0),
+                                   atol=1e-6)
+        resampled_cells = resize(cells.astype(float), (450, 450), order=1, anti_aliasing=True) > 0.999
+        interior = ndimage.binary_erosion(resampled_cells, iterations=3)
+        gaps = ~ndimage.binary_dilation(resampled_cells, iterations=3)
+        for channel in range(3):
+            with self.subTest(channel=channel):
+                window = conditioning[channel, 31:481, 31:481]
+                self.assertAlmostEqual(float(window[interior].mean()), raw_conditioning(2000, 16),
+                                       delta=2 * 0.02 * 2000 / 65535)
+                self.assertLess(float(np.median(window[gaps])), raw_conditioning(0.5 * np.sqrt(300), 16))
+        np.testing.assert_array_equal(conditioning[:, :31], -1.0)
 
 
 if __name__ == "__main__":

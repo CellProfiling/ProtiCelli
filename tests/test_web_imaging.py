@@ -239,7 +239,7 @@ class WebImagingTests(unittest.TestCase):
         self.assertTrue(np.all(prepared[156:356, 106:406, 0] == 1))
         self.assertEqual(float(prepared[0, 0, 0]), 0.0)
 
-    def test_optional_proticelli_normalization_runs_after_crop_and_records_gains(self):
+    def test_optional_proticelli_normalization_records_stage_and_gains(self):
         base = np.linspace(0, 240, 300 * 400, dtype=np.float32).reshape(300, 400)
         channels = {
             "microtubules": base * 0.45,
@@ -261,7 +261,7 @@ class WebImagingTests(unittest.TestCase):
         self.assertTrue(np.all(prepared[0, 0] == -1.0))
         normalization = manifest["normalization"]
         self.assertTrue(normalization["applied"])
-        self.assertEqual(normalization["stage"], "after_crop")
+        self.assertEqual(normalization["stage"], "before_resampling")
         self.assertEqual(normalization["bit_depth"], 8)
         self.assertEqual(normalization["parameters"]["ref_channel"], 2)
         self.assertEqual(

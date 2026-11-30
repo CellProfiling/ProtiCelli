@@ -233,8 +233,9 @@ class BackgroundRemover:
     returned unchanged; an all-zero protein placeholder therefore stays zero.
     See ``proticelli/data/background.py`` for the algorithm and its limits.
 
-    Apply it to raw counts (0 = no signal) **before** ``ImageNormalizer``, on
-    the single-cell crop the model will see. If the crop is zero-padded,
+    Apply it to raw counts (0 = no signal) **before** ``ImageNormalizer`` and
+    ``ResolutionResampler``, on the single-cell crop the model will see, at
+    its own pixel size. If the crop is zero-padded,
     estimate the unpadded part on its own (counted in, the padding's zeros
     make the channel count as already black; masked with ``valid``, it still
     sizes the blocks from the whole canvas). A crop mostly filled with cells

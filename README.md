@@ -20,7 +20,8 @@ code.
 
 - **Prepare your images:** import TIFF/OME-TIFF, PNG, JPEG and other common
   formats; map MT, nucleus and ER channels; drag a 512 × 512 crop window;
-  optionally resample and apply ProtiCelli normalization after cropping.
+  optionally remove the background, apply ProtiCelli normalization and
+  resample, in the order of the Python pipeline.
 - **Simulate protein staining:** choose a target protein and an optional
   cell-line condition. The defaults are unconditional cell line, one ensemble
   member, and float32 compute; sampling details are configurable.
@@ -227,22 +228,29 @@ recommended when quantitative intensities matter because JPEG is lossy.
 Animated or multi-frame non-TIFF images are rejected; use TIFF for image stacks.
 After mapping, a composite field-of-view preview provides a draggable, fixed
 512 × 512 checkpoint window. The window can extend past large, native-size, or
-smaller source images; out-of-bounds regions receive zero padding. Optional
-pixel-size resampling, crop coordinates, and per-edge padding are recorded in
-the input and export manifests. After choosing the crop, **Remove background
-from cropped image** optionally applies the package's
-[`BackgroundRemover`](#backgroundremover--remove-the-background) to the
-512 × 512 crop, the single-cell input the model sees, before any
-normalization. When the image fills only part of the crop (a small image, or a
-window reaching past an edge), the background is estimated on that part alone,
-so the zero padding neither enters the estimate nor sizes its blocks. The
-remover's settings and, per channel, the median of the background surface
+smaller source images; out-of-bounds regions are padded (with 0, or with -1
+once normalized). The window starts centered as `center_crop_or_pad` centers
+an image. Optional pixel-size resampling uses the package's
+`ResolutionResampler`, which leaves pixel sizes within 0.001 µm/px of
+0.1067 µm/px unchanged. Whether the image was resampled, the crop coordinates
+and the per-edge padding are recorded in the input and export manifests.
+After choosing the crop, **Remove background from cropped image** optionally
+applies the package's
+[`BackgroundRemover`](#backgroundremover--remove-the-background), and
+**Normalize cropped image with ProtiCelli** the package's `ImageNormalizer`,
+in that order and as in the Python pipeline: on the source pixels the
+512 × 512 window draws on, at the image's own pixel size, before resampling
+and padding. When the whole image lies inside the window these are all its
+pixels, and with the window centered the prepared input equals the Python
+pipeline's. On a larger field they are the window's area plus a margin of a
+few pixels that resampling can read (`source_region` in the input manifest).
+The padding stays out of both steps, so it neither enters the background
+estimate nor sizes its blocks, and does not shift the normalization gains.
+The remover's settings and, per channel, the median of the background surface
 subtracted, the chosen background shape, the first estimate's level and noise
 width, and any final-check adjustment are recorded in the input and export
-manifests.
-**Normalize cropped
-image with ProtiCelli** optionally applies the package's `ImageNormalizer` to a
-temporary `[microtubules, protein=0, nucleus, ER]` stack, then retains the three
+manifests. Normalization runs on a temporary
+`[microtubules, protein=0, nucleus, ER]` stack, then retains the three
 reference channels. Bit depth can be auto-detected or fixed to 8/16-bit. The
 normalizer parameters, effective bit depth, four channel gains, and output
 range are recorded in the input and export manifests. This scientific
@@ -408,7 +416,7 @@ from proticelli.data import BackgroundRemover
 clean = BackgroundRemover().transform(stack)   # raw counts in, float32 counts out
 ```
 
-Run it on the raw counts of the single-cell crop you give the model, as the GUI does. If the crop is zero-padded, estimate the unpadded part as its own array and put the result back into the padded canvas, as the GUI does: counted in, the padding's exact zeros make the channels count as already black, and masking it with `valid` still sizes the blocks from the whole canvas (see **Tiles** under Limits). Then normalize `clean` with `ImageNormalizer` instead of `stack`. `clean` is float32 counts, so do not pass it to prediction or training with `input_range="auto"`, which reads float values above 1 as already normalized. See [`BackgroundRemover`](#backgroundremover--remove-the-background).
+Run it on the raw counts of the single-cell crop you give the model, at the crop's own pixel size before resampling (step 4), as the GUI does: removed after resampling, more background stays behind (in our tests on real crops enlarged 1.5×, a median 34% of it instead of 5%). Then normalize `clean` with `ImageNormalizer` instead of `stack`, and pad last (`center_crop_or_pad`, step 4), as the GUI does. If your crop is already zero-padded, run both on the unpadded part as its own array: counted in, the padding's exact zeros make the channels count as already black and lower the normalization percentiles, and masking it with `valid` still sizes the blocks from the whole canvas (see **Tiles** under Limits). `clean` is float32 counts, so do not pass it to prediction or training with `input_range="auto"`, which reads float values above 1 as already normalized. See [`BackgroundRemover`](#backgroundremover--remove-the-background).
 
 The model consumes conditioning on a nominal `[-1, 1]` scale. Use `ImageNormalizer` on raw stacks,
 then pass `input_range="normalized"` to prediction so an all-positive normalized
@@ -939,7 +947,7 @@ We also checked what matters downstream, with rules fixed before the run: ProtiC
 
 `estimate` returns the background and, per image (a list of dicts for a batch), a dict with `channels` and `background_mask` (`[H, W]`, the pixels used as background). Each `channels` entry holds `model` (`"constant"`, `"plane"`, `"quadratic"`, `"mesh"`; `"black"` = left unchanged; `"skipped"` = not selected; `"scarce_p2"` = no usable background, 2nd percentile used; `"empty"` = no valid pixel), the background `level` and noise width `sigma`, `background_fraction`, and the diagnostics `capped_fraction`, `anchor_shift`, `below_fraction` and `adjustment` (`None`, `"refit_below"` or `"lowered_locally"`). After `"refit_below"`, `model` is the re-estimated shape and `initial_model` the first one; `level`, `sigma`, `capped_fraction`, `anchor_shift` and `background_mask` describe the estimate before that final check. Entries of `"black"`, `"skipped"`, `"empty"` and `"scarce_p2"` channels carry only `model`, `level`, `sigma` and `background_fraction` (`"scarce_p2"` also `texture_ratio`). Results are deterministic for a given image and channel order; reordering the channels can change them, in a weak channel by up to a few noise widths. Drop `background_mask` before saving the info as JSON.
 
-Run it on the single-cell crop the model will see, as the GUI does with its 512 × 512 crop. A crop mostly filled with cells leaves few gaps to estimate from; see **Crops filled with cells** under Limits.
+Run it on the single-cell crop the model will see, at its own pixel size before resampling and padding, as the GUI does with the source pixels of its 512 × 512 window. A crop mostly filled with cells leaves few gaps to estimate from; see **Crops filled with cells** under Limits.
 
 ---
 
