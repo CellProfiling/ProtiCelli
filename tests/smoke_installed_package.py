@@ -96,6 +96,14 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 0)
         self.assertIn("--mode", output.getvalue())
 
+    def test_background_subtraction_module_is_installed(self):
+        # BackgroundSubtractor imports its algorithm lazily; check that the installed wheel ships it.
+        from proticelli.data import BackgroundSubtractor
+        image = np.random.default_rng(0).poisson(100, (64, 64, 2)).astype(np.uint16)
+        clean = BackgroundSubtractor().transform(image)
+        self.assertEqual(clean.shape, image.shape)
+        self.assertLess(float(np.median(clean)), 20.0)   # the 100-count offset is gone
+
 
 if __name__ == "__main__":
     unittest.main()
