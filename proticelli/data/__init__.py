@@ -1,5 +1,5 @@
-from .preprocessing import (BackgroundSubtractor, ChannelAssembler, ImageNormalizer, ResolutionResampler,
+from .preprocessing import (BackgroundRemover, ChannelAssembler, ImageNormalizer, ResolutionResampler,
                             center_crop_or_pad)
 
-__all__ = ["BackgroundSubtractor", "ChannelAssembler", "ImageNormalizer", "ResolutionResampler",
+__all__ = ["BackgroundRemover", "ChannelAssembler", "ImageNormalizer", "ResolutionResampler",
            "center_crop_or_pad"]

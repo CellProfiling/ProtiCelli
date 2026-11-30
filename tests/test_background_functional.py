@@ -1,4 +1,4 @@
-"""Functional tests of BackgroundSubtractor / proticelli.data.background on synthetic fluorescence fields.
+"""Functional tests of BackgroundRemover / proticelli.data.background on synthetic fluorescence fields.
 
 Every expected value comes from how the image was built (known background surface, known cell mask,
 Poisson noise of width sqrt(lambda)), from a physical invariance (camera gain, pedestal, storage dtype),
@@ -13,7 +13,7 @@ import unittest
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 
-from proticelli.data import BackgroundSubtractor, ImageNormalizer, center_crop_or_pad
+from proticelli.data import BackgroundRemover, ImageNormalizer, center_crop_or_pad
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +67,7 @@ class BackgroundShapeTests(unittest.TestCase):
             with self.subTest(density=density):
                 mask = disc_cells(h, w, n, radius, seed=4)
                 image = poisson_counts(truth + mask[..., None] * np.array([800.0, 300.0, 1200.0]), seed=7)
-                est, info = BackgroundSubtractor().estimate(image)
+                est, info = BackgroundRemover().estimate(image)
                 for c in range(3):
                     self.assertIn(info["channels"][c]["model"], ("quadratic", "mesh"))
                     err = noise_units(est[..., c], truth[..., c])
@@ -88,7 +88,7 @@ class BackgroundShapeTests(unittest.TestCase):
             with self.subTest(seed=seed):
                 mask = disc_cells(h, w, 10, 16, seed=seed)
                 image = poisson_counts(truth[..., None] + mask[..., None] * 800.0, seed=seed + 10)
-                est, info = BackgroundSubtractor().estimate(image)
+                est, info = BackgroundRemover().estimate(image)
                 err = noise_units(est[..., 0], truth)
                 self.assertIn(info["channels"][0]["model"], ("plane", "quadratic", "mesh"))
                 self.assertLess(float(np.abs(err).mean()), 0.1)
@@ -107,7 +107,7 @@ class BackgroundShapeTests(unittest.TestCase):
         truth = 100 + 60 * np.exp(-((xx - 128) ** 2 + (yy - 128) ** 2) / (2 * 90 ** 2))
         mask = disc_cells(h, w, 10, 16, seed=4)
         image = poisson_counts(truth[..., None] + mask[..., None] * np.array([800.0, 300.0]), seed=7)
-        est, _ = BackgroundSubtractor().estimate(image)
+        est, _ = BackgroundRemover().estimate(image)
         for c in range(2):
             residual = np.sqrt(np.mean((est[..., c] - truth) ** 2))
             self.assertLess(residual / truth.std(), 0.5, c)
@@ -140,7 +140,7 @@ class BackgroundShapeTests(unittest.TestCase):
         oracle_ratio = np.sqrt(np.mean((oracle - truth) ** 2)) / truth.std()
         self.assertLess(oracle_ratio, 0.25)                    # premise: the glow is recoverable from the data
 
-        est, info = BackgroundSubtractor().estimate(image)
+        est, info = BackgroundRemover().estimate(image)
         ratio = np.sqrt(np.mean((est[..., 0] - truth) ** 2)) / truth.std()
         peak_error = float(noise_units(est[128, 128, 0], truth[128, 128]))
         detail = (f"residual/std={ratio:.2f} (oracle {oracle_ratio:.2f}), peak error={peak_error:.1f} sigma, "
@@ -162,7 +162,7 @@ class BackgroundShapeTests(unittest.TestCase):
         truth = np.stack([100 + 120 * xx / (w - 1), 100 + 120 * yy / (h - 1), np.full((h, w), 150.0)], -1)
         mask = disc_cells(h, w, 8, 14, seed=5)
         image = poisson_counts(truth + mask[..., None] * np.array([700.0, 900.0, 500.0]), seed=6)
-        est, _ = BackgroundSubtractor().estimate(image)
+        est, _ = BackgroundRemover().estimate(image)
         design = np.stack([np.ones(h * w), xx.ravel() / (w - 1), yy.ravel() / (h - 1)], axis=1)
         expected = {0: (120.0, 0.0), 1: (0.0, 120.0), 2: (0.0, 0.0)}
         for c, (ramp_x, ramp_y) in expected.items():
@@ -196,10 +196,10 @@ class InvarianceTests(unittest.TestCase):
         must agree within 0.02 noise widths.
         """
         image, truth = _float_field()
-        base, _ = BackgroundSubtractor().estimate(image)
+        base, _ = BackgroundRemover().estimate(image)
         for factor, atol_sigmas in ((64.0, 1e-4), (1 / 64, 1e-4), (1 / 65535, 0.02)):
             with self.subTest(factor=factor):
-                scaled, _ = BackgroundSubtractor().estimate((image * factor).astype(np.float32))
+                scaled, _ = BackgroundRemover().estimate((image * factor).astype(np.float32))
                 diff = np.abs(scaled / factor - base) / np.sqrt(truth)
                 self.assertLess(float(diff.max()), atol_sigmas)
 
@@ -212,8 +212,8 @@ class InvarianceTests(unittest.TestCase):
         widths rather than exact equality.
         """
         image, _ = _float_field()
-        base, info = BackgroundSubtractor().estimate(image)
-        raised, _ = BackgroundSubtractor().estimate(image + np.float32(250.0))
+        base, info = BackgroundRemover().estimate(image)
+        raised, _ = BackgroundRemover().estimate(image + np.float32(250.0))
         sigma = np.array([ch["sigma"] for ch in info["channels"]])
         self.assertLess(float((np.abs(raised - 250.0 - base).max((0, 1)) / sigma).max()), 0.02)
 
@@ -230,8 +230,8 @@ class InvarianceTests(unittest.TestCase):
         for lam in (5.0, 20.0):
             with self.subTest(lam=lam):
                 counts = poisson_counts(np.full((h, w, 2), lam) + mask[..., None] * np.array([300.0, 100.0]), seed=1)
-                est_counts, info_counts = BackgroundSubtractor().estimate(counts)
-                est_float, info_float = BackgroundSubtractor().estimate(counts / 65535.0)
+                est_counts, info_counts = BackgroundRemover().estimate(counts)
+                est_float, info_float = BackgroundRemover().estimate(counts / 65535.0)
                 gap = abs(float(est_float[..., 0].mean()) * 65535 - float(est_counts[..., 0].mean()))
                 s_counts = info_counts["channels"][0]["sigma"]
                 s_float = info_float["channels"][0]["sigma"] * 65535
@@ -264,15 +264,15 @@ class GuaranteeTests(unittest.TestCase):
             for dtype in (np.uint8, np.uint16, np.float32, np.float64):
                 with self.subTest(model=model, dtype=dtype.__name__):
                     image = counts.astype(dtype)
-                    clean, bg = BackgroundSubtractor(model=model).transform(image, return_background=True)
+                    clean, bg = BackgroundRemover(model=model).transform(image, return_background=True)
                     self.assertEqual((clean.dtype, bg.dtype), (np.float32, np.float32))
                     self.assertTrue(np.isfinite(bg).all() and bg.min() >= 0)
                     self.assertGreaterEqual(float(clean.min()), 0.0)
                     self.assertTrue(np.all(clean <= image.astype(np.float32)))
         for model in ("plane", "quadratic"):
-            _, info = BackgroundSubtractor(model=model).estimate(counts)
+            _, info = BackgroundRemover(model=model).estimate(counts)
             self.assertEqual({ch["model"] for ch in info["channels"]}, {model})
-            _, info = BackgroundSubtractor(model=model).estimate(counts[:40, :40])
+            _, info = BackgroundRemover(model=model).estimate(counts[:40, :40])
             self.assertEqual({ch["model"] for ch in info["channels"]}, {"constant"})
 
     def test_storage_dtype_and_memory_layout_do_not_change_the_estimate(self):
@@ -290,10 +290,10 @@ class GuaranteeTests(unittest.TestCase):
         strided[...] = counts
         variants = [counts.astype(t) for t in (np.uint8, np.uint16, np.int32, np.int64, np.float32, np.float64)]
         variants += [np.asfortranarray(counts.astype(np.uint16)), strided]
-        reference, _ = BackgroundSubtractor().estimate(variants[0])
+        reference, _ = BackgroundRemover().estimate(variants[0])
         for k, image in enumerate(variants[1:], 1):
             with self.subTest(variant=k, dtype=image.dtype.name):
-                np.testing.assert_array_equal(BackgroundSubtractor().estimate(image)[0], reference)
+                np.testing.assert_array_equal(BackgroundRemover().estimate(image)[0], reference)
                 np.testing.assert_array_equal(image, counts)          # the input itself is never modified
         self.assertLess(float(np.abs(np.median(reference, axis=(0, 1)) - 12.0).max()), 0.5)
 
@@ -312,7 +312,7 @@ class GuaranteeTests(unittest.TestCase):
             with self.subTest(n_zeros=n_zeros, zero_fraction=zero_fraction):
                 image = base.copy()
                 image.reshape(-1)[order[:n_zeros]] = 0.0
-                sub = BackgroundSubtractor(zero_fraction=zero_fraction)
+                sub = BackgroundRemover(zero_fraction=zero_fraction)
                 clean, bg = sub.transform(image, return_background=True)
                 model = sub.estimate(image)[1]["channels"][0]["model"]
                 if black:
@@ -338,7 +338,7 @@ class GuaranteeTests(unittest.TestCase):
         cluster[100:130, 100:130] = 0.0
         for name, image in (("scattered 0.8 %", scattered), ("30 x 30 cluster", cluster)):
             with self.subTest(case=name):
-                bg, info = BackgroundSubtractor().estimate(image)
+                bg, info = BackgroundRemover().estimate(image)
                 live = image[..., 0] > 0
                 within = float((np.abs(bg[..., 0][live] - 50) <= 5).mean())
                 self.assertNotEqual(info["channels"][0]["model"], "black")
@@ -351,9 +351,9 @@ class GuaranteeTests(unittest.TestCase):
         Non-integer float constant: no noise, so the output must be exactly 0. Integer constant: the
         estimator dithers by +-0.5, so the remaining output is bounded by 0.5 count.
         """
-        clean = BackgroundSubtractor().transform(np.full((64, 64, 2), 100.5, np.float32))
+        clean = BackgroundRemover().transform(np.full((64, 64, 2), 100.5, np.float32))
         np.testing.assert_array_equal(clean, 0)
-        clean = BackgroundSubtractor().transform(np.full((64, 64, 2), 100, np.uint16))
+        clean = BackgroundRemover().transform(np.full((64, 64, 2), 100, np.uint16))
         self.assertLessEqual(float(clean.max()), 0.5)
 
     def test_tiny_and_strip_shaped_images(self):
@@ -366,7 +366,7 @@ class GuaranteeTests(unittest.TestCase):
         for shape in [(1, 1), (2, 2), (1, 7), (17, 17), (5, 300), (300, 5), (4, 1000)]:
             with self.subTest(shape=shape):
                 image = poisson_counts(np.full(shape + (2,), 100.0), seed=sum(shape))
-                clean, bg = BackgroundSubtractor().transform(image, return_background=True)
+                clean, bg = BackgroundRemover().transform(image, return_background=True)
                 self.assertEqual(clean.shape, image.shape)
                 self.assertTrue(np.isfinite(bg).all() and bg.min() >= 0)
                 self.assertTrue(np.all((clean >= 0) & (clean <= image)))
@@ -374,8 +374,8 @@ class GuaranteeTests(unittest.TestCase):
                     self.assertLess(float(np.abs(np.median(bg, axis=(0, 1)) - 100).max()), 1.0)
         rng = np.random.default_rng(9)
         strip = (100 + rng.normal(0, 10, (5, 300, 2))).astype(np.float32)
-        a, _ = BackgroundSubtractor().estimate(strip)
-        b, _ = BackgroundSubtractor().estimate(np.ascontiguousarray(strip.transpose(1, 0, 2)))
+        a, _ = BackgroundRemover().estimate(strip)
+        b, _ = BackgroundRemover().estimate(np.ascontiguousarray(strip.transpose(1, 0, 2)))
         np.testing.assert_allclose(b.transpose(1, 0, 2), a, atol=1e-3)
 
     def test_background_mask_separates_cells_from_background(self):
@@ -392,7 +392,7 @@ class GuaranteeTests(unittest.TestCase):
         valid[:, :30] = False
         for v in (None, valid):
             with self.subTest(valid=v is not None):
-                bm = BackgroundSubtractor().estimate(image, valid=v)[1]["background_mask"]
+                bm = BackgroundRemover().estimate(image, valid=v)[1]["background_mask"]
                 self.assertEqual((bm.shape, bm.dtype), (mask.shape, np.dtype(bool)))
                 self.assertLess(float(bm[mask].mean()), 0.005)
                 usable = ~mask if v is None else (~mask & v)
@@ -427,12 +427,12 @@ class ValidMaskTests(unittest.TestCase):
                 image = np.zeros((256, 256, 2), np.uint16)
                 image[28:228, 28:228] = field
 
-                clean, info = BackgroundSubtractor().transform(image), BackgroundSubtractor().estimate(image)[1]
+                clean, info = BackgroundRemover().transform(image), BackgroundRemover().estimate(image)[1]
                 self.assertEqual({ch["model"] for ch in info["channels"]}, {"black"})
                 np.testing.assert_array_equal(clean, image.astype(np.float32))
 
-                clean, bg = BackgroundSubtractor().transform(image, valid=valid, return_background=True)
-                info = BackgroundSubtractor().estimate(image, valid=valid)[1]
+                clean, bg = BackgroundRemover().transform(image, valid=valid, return_background=True)
+                info = BackgroundRemover().estimate(image, valid=valid)[1]
                 self.assertNotIn("black", {ch["model"] for ch in info["channels"]})
                 np.testing.assert_array_equal(clean[~valid], 0)
                 self.assertFalse(np.any(info["background_mask"] & ~valid))
@@ -458,7 +458,7 @@ class ValidMaskTests(unittest.TestCase):
         a[:30], b[:, :40] = 5000.0, 5000.0
         va, vb = np.ones((h, w), bool), np.ones((h, w), bool)
         va[:30], vb[:, :40] = False, False
-        sub = BackgroundSubtractor()
+        sub = BackgroundRemover()
         clean, bg = sub.transform(np.stack([a, b]), valid=np.stack([va, vb]), return_background=True)
         for i, (img, v, offset) in enumerate(((a, va, 90.0), (b, vb, 300.0))):
             np.testing.assert_array_equal(clean[i], sub.transform(img, valid=v))
@@ -471,7 +471,7 @@ class ValidMaskTests(unittest.TestCase):
     def test_masked_out_pixels_are_still_background_subtracted(self):
         """Pixels excluded with ``valid`` (a 20 x 20 dust spot of 3000 counts) still lose the 150-count floor.
 
-        README: "Subtraction still applies to every pixel." The dust pixels must come out as their input
+        README: "Removal still applies to every pixel." The dust pixels must come out as their input
         minus the true offset, within 1 count (the offset's own sampling error is ~0.1 count).
         """
         mask = disc_cells(256, 256, 10, 16, seed=8)
@@ -481,7 +481,7 @@ class ValidMaskTests(unittest.TestCase):
         image[dust] = np.random.default_rng(10).poisson(3150.0, (dust.sum(), 2))
         valid = np.ones(mask.shape, bool)
         valid[190:230, 20:60] = False
-        clean = BackgroundSubtractor().transform(image, valid=valid)
+        clean = BackgroundRemover().transform(image, valid=valid)
         self.assertLess(float(np.abs(clean[dust] - (image[dust] - 150.0)).max()), 1.0)
 
 
@@ -501,11 +501,11 @@ class ConsensusTests(unittest.TestCase):
         """
         mask = disc_cells(256, 256, 40, 18, seed=4)
         image = poisson_counts(100.0 + mask[..., None] * np.array([800.0, 5.0]), seed=3)
-        joint, _ = BackgroundSubtractor().estimate(image)
-        alone, _ = BackgroundSubtractor(channels=[1]).estimate(image)
+        joint, _ = BackgroundRemover().estimate(image)
+        alone, _ = BackgroundRemover(channels=[1]).estimate(image)
         pre_subtracted = image.copy()
         pre_subtracted[..., 0] = np.where(mask, image[..., 0], 0)
-        black_detector, info = BackgroundSubtractor().estimate(pre_subtracted)
+        black_detector, info = BackgroundRemover().estimate(pre_subtracted)
         self.assertEqual(info["channels"][0]["model"], "black")
         self.assertLess(abs(float(joint[..., 1].mean()) - 100), 0.5)
         self.assertLess(abs(float(black_detector[..., 1].mean()) - 100), 0.5)
@@ -523,11 +523,11 @@ class ConsensusTests(unittest.TestCase):
         rng = np.random.default_rng(2)
         image = (np.array([60.0, 110.0, 80.0, 140.0]) + mask[..., None] * np.array([500.0, 300.0, 700.0, 200.0])
                  + rng.normal(0, 6, (h, w, 4))).astype(np.float32)
-        sub31, sub13 = BackgroundSubtractor(channels=(3, 1)), BackgroundSubtractor(channels=(1, 3))
+        sub31, sub13 = BackgroundRemover(channels=(3, 1)), BackgroundRemover(channels=(1, 3))
         clean31, bg31 = sub31.transform(image, return_background=True)
         _, bg13 = sub13.transform(image, return_background=True)
         np.testing.assert_allclose(bg31, bg13, atol=1e-4)
-        sliced, _ = BackgroundSubtractor().estimate(image[..., [3, 1]])
+        sliced, _ = BackgroundRemover().estimate(image[..., [3, 1]])
         np.testing.assert_allclose(bg31[..., [3, 1]], sliced, atol=1e-4)
         np.testing.assert_array_equal(clean31[..., [0, 2]], image[..., [0, 2]])
         info = sub31.estimate(image)[1]
@@ -556,10 +556,10 @@ class OverSubtractionTests(unittest.TestCase):
         for i in range(2):
             for j in range(2):
                 sl = (slice(128 * i, 128 * i + 128), slice(128 * j, 128 * j + 128))
-                tile_bg, _ = BackgroundSubtractor().estimate(image[sl])
+                tile_bg, _ = BackgroundRemover().estimate(image[sl])
                 err = (tile_bg - truth[sl][..., None]) / np.sqrt(offsets[i, j])
                 self.assertLess(float(np.abs(err).max()), 0.5, (i, j))
-        whole, _ = BackgroundSubtractor().estimate(image)
+        whole, _ = BackgroundRemover().estimate(image)
         dark = (slice(0, 128), slice(0, 128))
         over = (whole[dark] - 80.0) / np.sqrt(80.0)
         self.assertLess(float(np.median(over)), 1.0)
@@ -579,8 +579,8 @@ class OverSubtractionTests(unittest.TestCase):
         for seed in range(4):
             mask = disc_cells(h, w, 90, 24, seed=seed)
             image = poisson_counts(floor[..., None] + mask[..., None] * gains, seed=1 + seed)
-            clean, bg = BackgroundSubtractor().transform(image, return_background=True)
-            info = BackgroundSubtractor().estimate(image)[1]
+            clean, bg = BackgroundRemover().transform(image, return_background=True)
+            info = BackgroundRemover().estimate(image)[1]
             for c, gain in enumerate(gains):
                 with self.subTest(seed=seed, channel=c):
                     ch = info["channels"][c]
@@ -612,7 +612,7 @@ class DiagnosticsTests(unittest.TestCase):
         for name, floor in floors.items():
             with self.subTest(floor=name):
                 image = poisson_counts(floor[..., None] + mask[..., None] * 800.0, seed=7)
-                sigma = BackgroundSubtractor().estimate(image)[1]["channels"][0]["sigma"]
+                sigma = BackgroundRemover().estimate(image)[1]["channels"][0]["sigma"]
                 if name == "constant":
                     self.assertLess(abs(sigma / np.sqrt(400 + 1 / 12) - 1), 0.05, sigma)
                 else:
@@ -625,7 +625,7 @@ class DiagnosticsTests(unittest.TestCase):
 
 class PipelineAndFailureTests(unittest.TestCase):
     def test_pipeline_background_matches_padding_at_minus_one(self):
-        """Raw 4-channel stack -> BackgroundSubtractor -> ImageNormalizer(16) -> center_crop_or_pad(512).
+        """Raw 4-channel stack -> BackgroundRemover -> ImageNormalizer(16) -> center_crop_or_pad(512).
 
         Vignetted floors (200, 0, 300, 150 counts) under cells; channel 1 is the all-zero protein placeholder.
         After the pipeline the padding is exactly -1, the placeholder is exactly -1, the true background
@@ -644,7 +644,7 @@ class PipelineAndFailureTests(unittest.TestCase):
         cell_px = ndimage.binary_erosion(mask, iterations=3)
         normalizer = ImageNormalizer(bit_depth=16)
 
-        clean = BackgroundSubtractor().transform(stack)
+        clean = BackgroundRemover().transform(stack)
         ready, meta = center_crop_or_pad(normalizer.transform(clean), return_metadata=True)
         top, _, left, _ = meta["padding_tblr"]
         field = np.zeros((512, 512), bool)
@@ -664,7 +664,7 @@ class PipelineAndFailureTests(unittest.TestCase):
         rng = np.random.default_rng(0)
         raw = rng.poisson(100.0, (64, 64, 4)).astype(np.uint16)
         normalized = ImageNormalizer(bit_depth=16).transform(raw)
-        sub = BackgroundSubtractor()
+        sub = BackgroundRemover()
         with self.assertRaisesRegex(ValueError, "negative"):
             sub.transform(normalized)
         bad = raw.astype(np.float32)
@@ -677,12 +677,12 @@ class PipelineAndFailureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sub.transform(raw, valid=np.ones((1, 64, 64), bool))
         with self.assertRaises(ValueError):
-            BackgroundSubtractor(block_size=16.0)
+            BackgroundRemover(block_size=16.0)
         with self.assertRaisesRegex(ValueError, "channel"):
-            BackgroundSubtractor(channels=[4]).transform(batch)
-        reference = BackgroundSubtractor(channels=[0, 2], block_size=16).transform(raw)
-        numpy_args = BackgroundSubtractor(channels=np.array([0, 2]), block_size=np.int64(16),
-                                          zero_fraction=np.float32(0.01)).transform(raw)
+            BackgroundRemover(channels=[4]).transform(batch)
+        reference = BackgroundRemover(channels=[0, 2], block_size=16).transform(raw)
+        numpy_args = BackgroundRemover(channels=np.array([0, 2]), block_size=np.int64(16),
+                                       zero_fraction=np.float32(0.01)).transform(raw)
         np.testing.assert_array_equal(numpy_args, reference)
         clean, bg = sub.fit(raw).fit_transform(raw, valid=np.ones((64, 64), bool), return_background=True)
         np.testing.assert_array_equal(bg, sub.estimate(raw)[0])

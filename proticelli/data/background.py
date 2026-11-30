@@ -1,6 +1,6 @@
 """Consensus background estimation for multi-channel fluorescence images.
 
-Used by :class:`proticelli.data.BackgroundSubtractor`; the functions here work on one image laid out as
+Used by :class:`proticelli.data.BackgroundRemover`; the functions here work on one image laid out as
 ``[C, H, W]`` raw counts (0 = no signal).
 
 1. **Background is where no channel has signal.** Cells are detected in every channel against its current

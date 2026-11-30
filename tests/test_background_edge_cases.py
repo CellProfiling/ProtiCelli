@@ -1,4 +1,4 @@
-"""Edge cases of proticelli/data/background.py and BackgroundSubtractor (from the correctness review).
+"""Edge cases of proticelli/data/background.py and BackgroundRemover (from the correctness review).
 
 Every expected value comes from how the synthetic image is built (known offset or ramp, known cells, Poisson
 noise of known width), never from the estimator. ``EdgeCases`` are regressions for defects the review found;
@@ -10,7 +10,7 @@ import unittest
 import numpy as np
 from scipy import ndimage
 
-from proticelli.data import BackgroundSubtractor
+from proticelli.data import BackgroundRemover
 
 H = W = 256
 
@@ -40,7 +40,7 @@ class EdgeCases(unittest.TestCase):
         ch0 = np.clip(rng.normal(0, 10, mask.shape) + mask * 200, 0, None).round()
         rest = rng.poisson(150 + mask[..., None] * np.array([300, 1200, 500]))
         image = np.concatenate([ch0[..., None], rest], -1).astype(np.uint16)
-        est, info = BackgroundSubtractor().estimate(image)
+        est, info = BackgroundRemover().estimate(image)
         self.assertEqual(info["channels"][0]["model"], "black")
         for c in (1, 2, 3):
             # Same tolerance as the package's own constant-offset test (~40,000 background pixels).
@@ -53,7 +53,7 @@ class EdgeCases(unittest.TestCase):
         ch0 = rng.poisson(3 + mask * 50)
         rest = rng.poisson(150 + mask[..., None] * np.array([300, 1200, 500]))
         image = np.concatenate([ch0[..., None], rest], -1).astype(np.uint16)
-        est, info = BackgroundSubtractor().estimate(image)
+        est, info = BackgroundRemover().estimate(image)
         for c in (1, 2, 3):
             self.assertLess(abs(float(est[..., c].mean()) - 150), 1.0, (c, info["channels"][c]["model"]))
 
@@ -67,7 +67,7 @@ class EdgeCases(unittest.TestCase):
         image[:40] = 0
         valid = np.ones((H, W), bool)
         valid[:40] = False
-        est, info = BackgroundSubtractor().estimate(image, valid=valid)
+        est, info = BackgroundRemover().estimate(image, valid=valid)
         # Same tolerance as the package's gradient test (Poisson width 10-20, ~40,000 background pixels).
         self.assertLess(float(np.abs(est[40:, :, 0] - truth[40:]).mean()), 3.0, info["channels"][0])
 
@@ -83,7 +83,7 @@ class EdgeCases(unittest.TestCase):
             spot = (yy - cy) ** 2 + (xx - cx) ** 2 < 8 ** 2
             dark |= spot & ~ndimage.binary_dilation(mask, iterations=3)
         image = np.random.default_rng(1).poisson(truth * np.where(dark, 0.7, 1.0) + mask * 800.0)
-        est, info = BackgroundSubtractor().estimate(image[..., None].astype(np.uint16))
+        est, info = BackgroundRemover().estimate(image[..., None].astype(np.uint16))
         off = ~dark & ~mask
         self.assertLess(float(np.abs(est[..., 0] - truth)[off].mean()), 3.0, info["channels"][0])
 
@@ -92,7 +92,7 @@ class EdgeCases(unittest.TestCase):
         # clipped MAD of all background pixels, so a 100->400 ramp reports ~109 instead of the ~16 Poisson width.
         truth = _ramp()
         image = np.random.default_rng(1).poisson(truth)[..., None].astype(np.uint16)
-        _, info = BackgroundSubtractor().estimate(image)
+        _, info = BackgroundRemover().estimate(image)
         true_noise = float(np.sqrt(truth.mean()))
         self.assertLess(info["channels"][0]["sigma"], 1.5 * true_noise, info["channels"][0])
 
@@ -111,7 +111,7 @@ class EdgeCases(unittest.TestCase):
         s = np.sqrt(0.5) / np.sqrt(-2 * np.log(0.7))
         truth = 100 + 300 * np.exp(-((xx / (size - 1) - .5) ** 2 + (yy / (size - 1) - .5) ** 2) / (2 * s ** 2))
         image = rng.poisson(truth + mask * 800)[..., None].astype(np.uint16)
-        est, info = BackgroundSubtractor(model="mesh").estimate(image)
+        est, info = BackgroundRemover(model="mesh").estimate(image)
         self.assertEqual(info["channels"][0]["model"], "mesh")
         self.assertLess(float(np.abs(est[..., 0] - truth)[~mask].mean()), 3.0, info["channels"][0])
 
@@ -122,7 +122,7 @@ class EdgeCases(unittest.TestCase):
         yy, xx = np.mgrid[:H, :W]
         truth = 100 + 75 * np.exp(-((xx / (W - 1) - .2) ** 2 + (yy / (H - 1) - .3) ** 2) / (2 * 0.35 ** 2))
         image = np.random.default_rng(1).poisson(truth + mask * 800)[..., None].astype(np.uint16)
-        est, info = BackgroundSubtractor().estimate(image)
+        est, info = BackgroundRemover().estimate(image)
         self.assertLess(float(np.abs(est[..., 0] - truth)[~mask].mean()), 3.0, info["channels"][0])
 
     def test_correlated_noise_errs_low(self):
@@ -132,7 +132,7 @@ class EdgeCases(unittest.TestCase):
         mask = _cells(n=10, h=128, w=128, radius=9)
         raw = np.random.default_rng(1).poisson(150 + mask[..., None] * np.array([800, 300, 1200])).astype(np.float32)
         image = np.round(ndimage.zoom(raw, (2, 2, 1), order=1)).astype(np.uint16)
-        est, info = BackgroundSubtractor().estimate(image)
+        est, info = BackgroundRemover().estimate(image)
         for c in range(3):
             level = float(est[..., c].mean())
             self.assertLessEqual(level, 151.0, c)
@@ -148,7 +148,7 @@ class Guarantees(unittest.TestCase):
                               ((1, 300, 2), {}), ((300, 1, 2), {}), ((64, 64, 2), dict(block_size=512)),
                               ((64, 64, 2), dict(block_size=8))):
             image = rng.poisson(100, shape).astype(np.uint16)
-            clean, est = BackgroundSubtractor(**kwargs).transform(image, return_background=True)
+            clean, est = BackgroundRemover(**kwargs).transform(image, return_background=True)
             self.assertTrue(np.isfinite(est).all(), shape)
             self.assertTrue((clean >= 0).all() and (clean <= image).all(), shape)
             if np.prod(shape[:2]) >= 300:
@@ -159,7 +159,7 @@ class Guarantees(unittest.TestCase):
         # Each channel has a distinct offset, so a permuted write-back would be visible immediately.
         offsets = np.array([50, 150, 400, 900])
         image = np.random.default_rng(0).poisson(offsets * np.ones((128, 128, 1))).astype(np.uint16)
-        est, info = BackgroundSubtractor(channels=[2, 0]).estimate(image)
+        est, info = BackgroundRemover(channels=[2, 0]).estimate(image)
         np.testing.assert_allclose(est.reshape(-1, 4).mean(0), [50, 0, 400, 0], atol=1.5)
         self.assertEqual([c["model"] for c in info["channels"]], ["constant", "skipped", "constant", "skipped"])
 
@@ -171,7 +171,7 @@ class Guarantees(unittest.TestCase):
         image = np.stack([(mask * rng.gamma(4, 100, mask.shape)).astype(np.float32),
                           rng.poisson(200 + mask * 900).astype(np.float32)], -1)
         before = image.copy()
-        clean = BackgroundSubtractor().transform(image)
+        clean = BackgroundRemover().transform(image)
         np.testing.assert_array_equal(image, before)
         np.testing.assert_array_equal(clean[..., 0], image[..., 0])
         self.assertLess(abs(float(np.median(clean[..., 1][~mask]))), 15.0)   # ~ one Poisson width at 200
@@ -180,7 +180,7 @@ class Guarantees(unittest.TestCase):
         # Integer channels are dithered only for estimation; the background is smooth, so for a constant field
         # the clean output must be X minus one spatially constant value (no per-pixel noise added).
         image = np.random.default_rng(3).poisson(120, (128, 128, 1)).astype(np.uint16)
-        clean, est = BackgroundSubtractor(model="constant").transform(image, return_background=True)
+        clean, est = BackgroundRemover(model="constant").transform(image, return_background=True)
         self.assertEqual(float(est.max() - est.min()), 0.0)
         pos = clean > 0
         np.testing.assert_allclose(image[pos].astype(np.float64) - clean[pos], float(est.flat[0]), atol=1e-3)

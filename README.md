@@ -385,12 +385,12 @@ stack = ChannelAssembler(has_protein=True).transform({
 **Background first (optional).** The model was trained on crops whose background is exactly black. If the space between cells is grey or uneven (camera offset, out-of-focus haze, uneven illumination, vignetting), remove it from the raw counts before normalizing. Channels that are already black (at least 1% exact zeros) come back unchanged:
 
 ```python
-from proticelli.data import BackgroundSubtractor
+from proticelli.data import BackgroundRemover
 
-clean = BackgroundSubtractor().transform(stack)   # raw counts in, float32 counts out
+clean = BackgroundRemover().transform(stack)   # raw counts in, float32 counts out
 ```
 
-Run it on the whole field of view (per imaging tile for stitched fields), before cropping or padding, then normalize `clean` with `ImageNormalizer` instead of `stack`. `clean` is float32 counts, so do not pass it to prediction or training with `input_range="auto"`, which reads float values above 1 as already normalized. See [`BackgroundSubtractor`](#backgroundsubtractor--remove-the-background).
+Run it on the whole field of view (per imaging tile for stitched fields), before cropping or padding, then normalize `clean` with `ImageNormalizer` instead of `stack`. `clean` is float32 counts, so do not pass it to prediction or training with `input_range="auto"`, which reads float values above 1 as already normalized. See [`BackgroundRemover`](#backgroundremover--remove-the-background).
 
 The model consumes conditioning on a nominal `[-1, 1]` scale. Use `ImageNormalizer` on raw stacks,
 then pass `input_range="normalized"` to prediction so an all-positive normalized
@@ -438,7 +438,7 @@ ready = resampler.transform(norm, xy_resolution=0.0707)
 If your images are already at 0.1067 µm/px this step is a no-op and can be skipped. The full end-to-end preprocessing pipeline reads:
 
 ```python
-from proticelli.data import (BackgroundSubtractor, ChannelAssembler, ImageNormalizer,
+from proticelli.data import (BackgroundRemover, ChannelAssembler, ImageNormalizer,
                              ResolutionResampler, center_crop_or_pad)
 
 stack = ChannelAssembler(has_protein=False).transform({
@@ -446,7 +446,7 @@ stack = ChannelAssembler(has_protein=False).transform({
     "nucleus":      "nucleus.tif",
     "er":           "er.tif",
 })
-clean = BackgroundSubtractor().transform(stack)  # optional; leaves already-black channels unchanged
+clean = BackgroundRemover().transform(stack)  # optional; leaves already-black channels unchanged
 norm  = ImageNormalizer(bit_depth=16).transform(clean)
 resampled = ResolutionResampler().transform(norm, xy_resolution=0.0707)
 ready = center_crop_or_pad(resampled)  # 512x512; normalized background is -1
@@ -870,14 +870,14 @@ Each dict value accepts a file path **or** a numpy array. Files saved as `(1, H,
 
 ---
 
-### `BackgroundSubtractor` — Remove the background
+### `BackgroundRemover` — Remove the background
 
 ```python
-from proticelli.data import BackgroundSubtractor
+from proticelli.data import BackgroundRemover
 
-subtractor = BackgroundSubtractor()
-clean = subtractor.transform(stack)            # float32, same shape, background removed, clamped at 0
-background, info = subtractor.estimate(stack)  # the background it would subtract, and diagnostics
+remover = BackgroundRemover()
+clean = remover.transform(stack)               # float32, same shape, background removed, clamped at 0
+background, info = remover.estimate(stack)     # the background it would remove, and diagnostics
 info["channels"][0]["model"]                   # "constant", "plane", "quadratic", "mesh", "black", "scarce_p2", ...
 ```
 
@@ -902,7 +902,7 @@ The output never exceeds the input cast to float32. Apply it to raw counts befor
 
 **How well it works.** We tested it on 3,360 channel images with a known background. The data were real HPA cells with added offsets, gradients, vignetting, haze or glow, plus Poisson and camera noise, at bright and dim signal, as integer and float counts. On the images with added background, its background error was less than half that of a 2nd-percentile subtraction (median 3% against 8% of the cells' 99th-percentile intensity). After normalization, its images also agreed better with the ideal ones: Pearson r was at least 0.74 in 90% of images, against 0.58. Images with a clean black background were left unchanged in 96% of cases.
 
-We also checked what matters downstream, with rules fixed before the run: ProtiCelli's predictions on five real datasets (HPA, KOLF, a hazy widefield platform, and confocal Caco-2 z-slices and maximum projections; 2,600 generations). Compared with no subtraction and with a 2nd-percentile subtraction, the agreement of the predicted with the real protein stain (Pearson r) never dropped meaningfully on any dataset: the 95% lower bound of the median change was -0.006 or higher everywhere. On these datasets, background subtraction changed predictions very little.
+We also checked what matters downstream, with rules fixed before the run: ProtiCelli's predictions on five real datasets (HPA, KOLF, a hazy widefield platform, and confocal Caco-2 z-slices and maximum projections; 2,600 generations). Compared with no background removal and with a 2nd-percentile subtraction, the agreement of the predicted with the real protein stain (Pearson r) never dropped meaningfully on any dataset: the 95% lower bound of the median change was -0.006 or higher everywhere. On these datasets, background removal changed predictions very little.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -916,8 +916,8 @@ We also checked what matters downstream, with rules fixed before the run: ProtiC
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `X` | `np.ndarray` | *required* | Raw counts, single image `[H, W, C]` or batch `[N, H, W, C]`; finite and nonnegative. Each image is estimated on its own. |
-| `valid` | `np.ndarray` or `None` | `None` | Boolean `[H, W]` (shared across a batch) or `[N, H, W]` mask of pixels allowed into the estimate, e.g. `False` on padding. Subtraction still applies to every pixel. Mark zero padding here: otherwise 1% or more padding makes the channel count as already black. |
-| `return_background` | `bool` | `False` | `transform` only: also return the subtracted background, same shape as `X`. |
+| `valid` | `np.ndarray` or `None` | `None` | Boolean `[H, W]` (shared across a batch) or `[N, H, W]` mask of pixels allowed into the estimate, e.g. `False` on padding. Removal still applies to every pixel. Mark zero padding here: otherwise 1% or more padding makes the channel count as already black. |
+| `return_background` | `bool` | `False` | `transform` only: also return the removed background, same shape as `X`. |
 
 `estimate` returns the background and, per image (a list of dicts for a batch), a dict with `channels` and `background_mask` (`[H, W]`, the pixels used as background). Each `channels` entry holds `model` (`"constant"`, `"plane"`, `"quadratic"`, `"mesh"`; `"black"` = left unchanged; `"skipped"` = not selected; `"scarce_p2"` = no usable background, 2nd percentile used; `"empty"` = no valid pixel), the background `level` and noise width `sigma`, `background_fraction`, and the diagnostics `capped_fraction`, `anchor_shift`, `below_fraction` and `adjustment` (`None`, `"refit_below"` or `"lowered_locally"`). After `"refit_below"`, `model` is the re-estimated shape and `initial_model` the first one; `level`, `sigma`, `capped_fraction`, `anchor_shift` and `background_mask` describe the estimate before that final check. Entries of `"black"`, `"skipped"`, `"empty"` and `"scarce_p2"` channels carry only `model`, `level`, `sigma` and `background_fraction` (`"scarce_p2"` also `texture_ratio`). Results are deterministic for a given image and channel order; reordering the channels can change them, in a weak channel by up to a few noise widths. Drop `background_mask` before saving the info as JSON.
 
@@ -1108,8 +1108,8 @@ proticelli-repo/
 │   │   ├── config.py         # EDMConfig dataclass
 │   │   └── default_config.py # Training argparse config & EDM constants
 │   ├── data/
-│   │   ├── preprocessing.py  # ChannelAssembler, BackgroundSubtractor, ImageNormalizer, ResolutionResampler
-│   │   ├── background.py     # Background estimation used by BackgroundSubtractor
+│   │   ├── preprocessing.py  # ChannelAssembler, BackgroundRemover, ImageNormalizer, ResolutionResampler
+│   │   ├── background.py     # Background estimation used by BackgroundRemover
 │   │   ├── antibody_map.pkl  # Protein label vocabulary
 │   │   └── cell_line_map.pkl # Cell line label vocabulary
 │   ├── models/

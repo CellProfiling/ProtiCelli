@@ -10,7 +10,7 @@ from unittest import mock
 import numpy as np
 
 import proticelli.data.background as B
-from proticelli.data import BackgroundSubtractor
+from proticelli.data import BackgroundRemover
 
 H = W = 256
 EDGES = B._block_edges((H, W), 32)                    # 8 x 8 blocks of 32 x 32 px
@@ -79,7 +79,7 @@ class JoinedChannelGuarantees(unittest.TestCase):
         img = dense_field(0.6, 8)
         X = np.stack([img, img[::-1, ::-1]])
         X0 = X.copy()
-        sub = BackgroundSubtractor()
+        sub = BackgroundRemover()
         clean, bg = sub.transform(X, return_background=True)
         _, infos = sub.estimate(X)
         np.testing.assert_array_equal(X, X0)

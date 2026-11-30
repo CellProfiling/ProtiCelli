@@ -214,10 +214,10 @@ class ChannelAssembler:
 
 
 # ---------------------------------------------------------------------------
-# BackgroundSubtractor
+# BackgroundRemover
 # ---------------------------------------------------------------------------
 
-class BackgroundSubtractor:
+class BackgroundRemover:
     """Remove the background of raw multi-channel fluorescence images.
 
     ProtiCelli's training crops have an exactly black background, which
@@ -267,10 +267,10 @@ class BackgroundSubtractor:
 
     Examples
     --------
-    >>> subtractor = BackgroundSubtractor()
-    >>> clean = subtractor.transform(stack)                        # raw counts, [H, W, 4]
-    >>> clean, background = subtractor.transform(stack, return_background=True)
-    >>> background, info = subtractor.estimate(stack)              # info["channels"][c]["model"]
+    >>> remover = BackgroundRemover()
+    >>> clean = remover.transform(stack)                           # raw counts, [H, W, 4]
+    >>> clean, background = remover.transform(stack, return_background=True)
+    >>> background, info = remover.estimate(stack)                 # info["channels"][c]["model"]
     >>> norm = ImageNormalizer(bit_depth=16).transform(clean)
     """
 
@@ -297,12 +297,12 @@ class BackgroundSubtractor:
         self.zero_fraction = float(zero_fraction)
         self.block_size = None if block_size is None else int(block_size)
 
-    def fit(self, X=None, y=None) -> BackgroundSubtractor:
+    def fit(self, X=None, y=None) -> BackgroundRemover:
         """No-op; returns self for API consistency."""
         return self
 
     def estimate(self, X: np.ndarray, valid: np.ndarray | None = None) -> tuple[np.ndarray, dict | list[dict]]:
-        """Estimate the background without subtracting it.
+        """Estimate the background without removing it.
 
         Parameters
         ----------
@@ -364,7 +364,7 @@ class BackgroundSubtractor:
 
     def transform(self, X: np.ndarray, valid: np.ndarray | None = None,
                   return_background: bool = False) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-        """Subtract each image's background.
+        """Remove each image's background.
 
         Parameters
         ----------
@@ -373,10 +373,10 @@ class BackgroundSubtractor:
             must be finite and nonnegative. Each image is estimated on its own.
         valid : np.ndarray, optional
             Boolean [H, W] (shared across a batch) or [N, H, W] mask of the
-            pixels allowed into the estimate. Subtraction still applies to
+            pixels allowed into the estimate. Removal still applies to
             every pixel.
         return_background : bool
-            Also return the subtracted background (same shape as ``X``).
+            Also return the removed background (same shape as ``X``).
 
         Returns
         -------
@@ -400,7 +400,7 @@ class BackgroundSubtractor:
                 or not np.isfinite(X).all()):
             raise ValueError("Expected nonempty finite real HWC or NHWC images")
         if np.any(X < 0):
-            raise ValueError("Background subtraction expects raw counts (0 = no signal); "
+            raise ValueError("Background removal expects raw counts (0 = no signal); "
                              "found negative values. Do not apply it to normalized [-1, 1] images.")
         if np.any(X > np.finfo(np.float32).max):
             raise ValueError("Input intensities exceed float32 range")
