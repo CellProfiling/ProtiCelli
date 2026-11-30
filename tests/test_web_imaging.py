@@ -125,6 +125,42 @@ class WebImagingTests(unittest.TestCase):
         self.assertFalse(manifest["resampled"])
         self.assertEqual(float(prepared[0, 0, 0]), 94.0)
 
+    def test_manifest_records_the_source_bit_depth_through_resampling(self):
+        # Resampling makes float32 of any input, so the acquisition depth must come from the mapped planes:
+        # 8 or 16 for uint8/uint16 planes (in either byte order), and None for floating-point planes.
+        cases = [((np.uint8,) * 3, 8), ((np.uint16,) * 3, 16), ((">u2",) * 3, 16), ((np.float32,) * 3, None)]
+        for dtypes, depth in cases:
+            channels = {key: np.full((300, 300), 40, dtype=dtype)
+                        for key, dtype in zip(("microtubules", "nucleus", "er"), dtypes)}
+            for resample in (False, True):
+                with self.subTest(dtypes=[np.dtype(d).name for d in dtypes], resample=resample):
+                    prepared, manifest = prepare_reference_channels(channels, pixel_size_um=0.08, resample=resample)
+                    self.assertEqual(manifest["source_bit_depth"], depth)
+                    if resample:
+                        self.assertEqual(prepared.dtype, np.float32)
+
+    def test_planes_need_normalization_unless_all_of_one_kind(self):
+        # Without normalization inference reads all planes one way: raw counts of one 8/16-bit depth, or floats.
+        # Signed or 32-bit counts have no such reading, an 8-bit plane among 16-bit ones would read as nearly
+        # black, and counts mixed with floats would reach inference as float32 counts read as already normalized.
+        # They are refused up front, with or without resampling; with normalization at a chosen depth they are
+        # accepted (the recorded source depth is then only provenance).
+        cases = [((np.int16,) * 3, None), ((np.int32,) * 3, None), ((np.uint32,) * 3, None),
+                 ((np.uint16, np.int16, np.uint16), None), ((np.uint16, np.float32, np.uint16), None),
+                 ((np.uint8, np.float64, np.float64), None), ((np.uint8, np.uint16, np.uint8), 16)]
+        for dtypes, depth in cases:
+            channels = {key: np.full((300, 300), 40, dtype=dtype)
+                        for key, dtype in zip(("microtubules", "nucleus", "er"), dtypes)}
+            for resample in (False, True):
+                with self.subTest(dtypes=[np.dtype(d).name for d in dtypes], resample=resample):
+                    with self.assertRaisesRegex(ImageValidationError, "normalization"):
+                        prepare_reference_channels(channels, pixel_size_um=0.08, resample=resample)
+                    prepared, manifest = prepare_reference_channels(
+                        channels, pixel_size_um=0.08, resample=resample, normalize=True, normalization_bit_depth=16)
+                    self.assertTrue(manifest["normalization"]["applied"])
+                    self.assertEqual(manifest["source_bit_depth"], depth)
+                    self.assertLessEqual(float(np.abs(prepared).max()), 1.0)
+
     def test_small_mapped_planes_are_centered_and_zero_padded(self):
         base = np.ones((200, 300), dtype=np.float32)
         channels = {key: base * (index + 1) for index, key in enumerate(("microtubules", "nucleus", "er"))}
