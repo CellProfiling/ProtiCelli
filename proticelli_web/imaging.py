@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import itertools
+import math
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -265,6 +266,58 @@ def read_image_plane(path: str | Path, plane_index: int) -> np.ndarray:
     return read_tiff_plane(path, plane_index) if suffix in {".tif", ".tiff"} else read_raster_plane(path, plane_index)
 
 
+def _is_count_plane(plane: np.ndarray) -> bool:
+    """Whether a plane holds 8- or 16-bit unsigned raw counts (in either byte order)."""
+    return plane.dtype.kind == "u" and plane.dtype.itemsize in (1, 2)
+
+
+_BACKGROUND_SUMMARY_KEYS = ("model", "initial_model", "adjustment", "level", "sigma", "background_fraction")
+
+
+def _background_summary(entry: dict[str, Any], background: np.ndarray) -> dict[str, Any]:
+    """Return the manifest's JSON-safe subset of one BackgroundRemover channel entry (non-finite -> None).
+
+    Adds ``removed_median``, the median of the background surface subtracted from the channel.
+    """
+    summary = {}
+    for key in _BACKGROUND_SUMMARY_KEYS:
+        if key in entry:
+            value = entry[key]
+            if isinstance(value, (float, np.floating)):
+                value = float(value) if np.isfinite(value) else None
+            summary[key] = value
+    # `level` is the remover's first consensus estimate; after a final-check re-estimate the surface actually
+    # subtracted can differ a lot. (Pixels clamped at 0 lose less than this surface.)
+    summary["removed_median"] = float(np.median(background))
+    return summary
+
+
+def _source_span(start: int, stop: int, source_length: int, target_length: int, shrinking: bool) -> tuple[int, int]:
+    """Source pixels ``[lo, hi)`` that resampled pixels ``[start, stop)`` are interpolated from.
+
+    Follows ``skimage.transform.resize(order=1, anti_aliasing=shrinking)``, which ``ResolutionResampler`` calls:
+    resampled pixel ``o`` is read at source coordinate ``(o + 0.5) * ratio - 0.5`` from its two neighbours
+    (``floor`` and ``floor + 1``, hence ``+ 2`` for the half-open bound), after a Gaussian of sigma
+    ``(ratio - 1) / 2``, truncated at 4 sigma, when shrinking. One extra pixel on each side absorbs rounding.
+    """
+    ratio = source_length / target_length
+    radius = int(4.0 * max(0.0, (ratio - 1.0) / 2.0) + 0.5) if shrinking else 0
+    lo = math.floor((start + 0.5) * ratio - 0.5) - radius - 1
+    hi = math.floor((stop - 0.5) * ratio - 0.5) + 2 + radius + 1
+    return max(0, lo), min(source_length, hi)
+
+
+def _centered_offset(length: int) -> int:
+    """Default window offset on one axis, placing the image as ``center_crop_or_pad`` does.
+
+    A longer image is cropped from ``(length - 512) // 2``; a shorter one gets ``(512 - length) // 2`` pixels of
+    padding before it, so an odd margin puts its extra pixel after the image.
+    """
+    if length >= MODEL_IMAGE_SIZE:
+        return (length - MODEL_IMAGE_SIZE) // 2
+    return -((MODEL_IMAGE_SIZE - length) // 2)
+
+
 def prepare_reference_channels(
     channels: dict[str, np.ndarray],
     *,
@@ -272,47 +325,76 @@ def prepare_reference_channels(
     resample: bool,
     crop_x: int | None = None,
     crop_y: int | None = None,
+    remove_background: bool = False,
     normalize: bool = False,
     normalization_bit_depth: int | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Assemble mapped planes into the checkpoint's canonical 512px input.
 
-    When requested, the package's :class:`ImageNormalizer` is applied after
-    resampling, cropping, and padding. A zero protein plane is inserted so its
-    four-channel convention remains ``[MT, protein, nucleus, ER]``.
+    Follows the package's Python pipeline: :class:`BackgroundRemover`, then
+    :class:`ImageNormalizer`, at the image's own pixel size, then
+    :class:`ResolutionResampler` (which leaves pixel sizes within its tolerance
+    of 0.1067 µm/px unchanged; ``resampled`` in the manifest records whether it
+    resampled), then padding with 0, or with -1 after normalization. The
+    512 × 512 window is placed at model resolution, centered as
+    ``center_crop_or_pad`` does unless ``crop_x`` and ``crop_y`` are given.
+    Removal and normalization use only the source pixels the window draws on:
+    without resampling exactly its pixels; with it, a margin of 1-2 pixels more
+    on each side (plus the anti-aliasing radius when shrinking) that resampling
+    can read. The padding stays out of both. A zero protein plane is inserted
+    for normalization so its four-channel convention remains
+    ``[MT, protein, nucleus, ER]``.
+
+    The manifest records ``source_bit_depth``: 8 or 16, the widest mapped
+    plane when every plane is uint8/uint16, otherwise None. Resampling and
+    background removal turn raw counts into float32, so an unnormalized
+    reference must be read as raw counts of that depth. Without normalization
+    the planes must therefore all be uint8, all uint16 or all floating point.
     """
 
     missing = [key for key in CHANNEL_KEYS if key not in channels]
     if missing:
         raise ImageValidationError(f"Missing channel mapping: {', '.join(missing)}.")
     planes = [np.asarray(channels[key]) for key in CHANNEL_KEYS]
-    source_depth = (max(plane.dtype.itemsize * 8 for plane in planes)
-                    if all(plane.dtype in (np.dtype('uint8'), np.dtype('uint16')) for plane in planes)
-                    else None)
+    count_planes = [_is_count_plane(plane) for plane in planes]
+    source_depth = max(plane.dtype.itemsize * 8 for plane in planes) if all(count_planes) else None
     if any(plane.ndim != 2 for plane in planes):
         raise ImageValidationError("Every mapped channel must be a 2D image plane.")
     if len({plane.shape for plane in planes}) != 1:
         raise ImageValidationError("Mapped landmark channels must have identical dimensions.")
     if not np.isfinite(planes).all():
         raise ImageValidationError("A mapped channel contains NaN or infinite values.")
+    one_depth = all(count_planes) and len({plane.dtype.itemsize for plane in planes}) == 1
+    if not normalize and not (one_depth or all(plane.dtype.kind == "f" for plane in planes)):
+        # Inference reads uint8/uint16 planes as raw counts of one bit depth and floats as unit-range or
+        # normalized values. Anything else has no single reading: an 8-bit plane among 16-bit ones would read as
+        # nearly black, and other integers (once resampled) or counts mixed with floats would reach inference as
+        # float32 counts read as already normalized.
+        names = ", ".join(sorted({plane.dtype.name for plane in planes}))
+        raise ImageValidationError(
+            f"Without normalization, map planes of one kind: all uint8, all uint16 or all floating point (got "
+            f"{names}). Otherwise enable ProtiCelli normalization and choose the 8- or 16-bit acquisition depth."
+        )
 
+    from proticelli.data import ResolutionResampler
+
+    resampler = ResolutionResampler()
     original_shape = tuple(int(value) for value in planes[0].shape)
-    transformed = planes
-    effective_pixel_size = float(pixel_size_um)
-    if resample:
-        from skimage.transform import resize
-
-        scale = effective_pixel_size / NATIVE_PIXEL_SIZE_UM
-        target_shape = tuple(max(1, int(round(value * scale))) for value in original_shape)
-        transformed = [
-            resize(plane, target_shape, order=1, preserve_range=True, anti_aliasing=scale < 1).astype(np.float32)
-            for plane in planes
-        ]
-        effective_pixel_size = NATIVE_PIXEL_SIZE_UM
-    transformed_shape = tuple(int(value) for value in transformed[0].shape)
+    source_pixel_size = float(pixel_size_um)
+    scale = source_pixel_size / resampler.model_resolution
+    # ResolutionResampler's own test, so a near-native pixel size is left unchanged here too.
+    resampling = resample and not np.isclose(source_pixel_size, resampler.model_resolution, atol=resampler.atol)
+    effective_pixel_size = NATIVE_PIXEL_SIZE_UM if resample else source_pixel_size
+    if resampling:
+        transformed_shape = tuple(int(round(value * scale)) for value in original_shape)
+        if min(transformed_shape) < 1:
+            raise ImageValidationError(f"Resampling to {NATIVE_PIXEL_SIZE_UM} µm/px would leave no pixels; check "
+                                       "the pixel size.")
+    else:
+        transformed_shape = original_shape
     height, width = transformed_shape
-    x = (width - MODEL_IMAGE_SIZE) // 2 if crop_x is None else int(crop_x)
-    y = (height - MODEL_IMAGE_SIZE) // 2 if crop_y is None else int(crop_y)
+    x = _centered_offset(width) if crop_x is None else int(crop_x)
+    y = _centered_offset(height) if crop_y is None else int(crop_y)
 
     # Keep the window center on the source image while allowing the fixed model
     # canvas to extend beyond any edge. This supports both small images and
@@ -323,45 +405,81 @@ def prepare_reference_channels(
             "The 512 × 512 crop window must remain centered somewhere on the source image."
         )
 
-    source_x0 = max(0, x)
-    source_y0 = max(0, y)
-    source_x1 = min(width, x + MODEL_IMAGE_SIZE)
-    source_y1 = min(height, y + MODEL_IMAGE_SIZE)
-    target_x0 = source_x0 - x
-    target_y0 = source_y0 - y
-    target_x1 = target_x0 + (source_x1 - source_x0)
-    target_y1 = target_y0 + (source_y1 - source_y0)
-    cropped = []
-    for plane in transformed:
-        canvas = np.zeros((MODEL_IMAGE_SIZE, MODEL_IMAGE_SIZE), dtype=plane.dtype)
-        canvas[target_y0:target_y1, target_x0:target_x1] = plane[
-            source_y0:source_y1,
-            source_x0:source_x1,
-        ]
-        cropped.append(canvas)
-    array = np.ascontiguousarray(np.stack(cropped, axis=-1))
+    # The window on the image at model resolution, and where it lands on the canvas.
+    window_x0 = max(0, x)
+    window_y0 = max(0, y)
+    window_x1 = min(width, x + MODEL_IMAGE_SIZE)
+    window_y1 = min(height, y + MODEL_IMAGE_SIZE)
+    window = (slice(window_y0, window_y1), slice(window_x0, window_x1))
+    target = (slice(window_y0 - y, window_y1 - y), slice(window_x0 - x, window_x1 - x))
     padding = {
         "left": max(0, -x),
         "top": max(0, -y),
         "right": max(0, x + MODEL_IMAGE_SIZE - width),
         "bottom": max(0, y + MODEL_IMAGE_SIZE - height),
     }
+    # The source pixels the window draws on. Background removal and normalization are computed on these alone.
+    if resampling:
+        region_y0, region_y1 = _source_span(window_y0, window_y1, original_shape[0], height, scale < 1)
+        region_x0, region_x1 = _source_span(window_x0, window_x1, original_shape[1], width, scale < 1)
+    else:
+        region_y0, region_y1, region_x0, region_x1 = window_y0, window_y1, window_x0, window_x1
+    region = (slice(region_y0, region_y1), slice(region_x0, region_x1))
+
+    background_removal: dict[str, Any] = {
+        "applied": False,
+        "method": "BackgroundRemover",
+        "stage": "before_resampling",
+    }
     normalization: dict[str, Any] = {
         "applied": False,
         "method": "ImageNormalizer",
-        "stage": "after_crop",
+        "stage": "before_resampling",
     }
+    part = None
+    if remove_background or normalize:
+        part = np.stack([plane[region] for plane in planes], axis=-1)
+        if float(part.min()) < 0:
+            if remove_background:
+                message = ("Background removal expects non-negative raw intensities; this image has negative values "
+                           "(for example, it is already normalized). Disable background removal for it.")
+            else:
+                message = ("ProtiCelli normalization expects non-negative raw intensities. "
+                           "Disable it when the selected image is already normalized.")
+            raise ImageValidationError(message)
     if normalize:
-        if float(array.min()) < 0:
-            raise ImageValidationError(
-                "ProtiCelli normalization expects non-negative raw intensities. "
-                "Disable it when the selected image is already normalized."
-            )
+        # Checked before the background estimate, which can take seconds.
         if normalization_bit_depth is not None and normalization_bit_depth not in {8, 16}:
             raise ImageValidationError("Normalization bit depth must be 8 or 16.")
+        if normalization_bit_depth is None and source_depth is None:
+            raise ImageValidationError("Choose 8- or 16-bit acquisition depth for planes that are not "
+                                       "uint8/uint16.")
+    if remove_background:
+        from proticelli.data import BackgroundRemover
+
+        # Estimated on the crop's source pixels as their own array, before any padding is added: counted in, the
+        # padding's exact zeros would make every channel look already black (>= 1 % zeros); masked out with valid,
+        # it would still size the blocks from the 512 canvas, too few for a small image's uneven background.
+        remover = BackgroundRemover()
+        background, info = remover.estimate(part)
+        # BackgroundRemover.transform, inlined because it does not return info: float32, clamped at 0, <= input.
+        part = np.maximum(np.subtract(part, background, dtype=np.float32), 0.0)
+        background_removal = {
+            "applied": True,
+            "method": "BackgroundRemover",
+            "stage": "before_resampling",
+            "parameters": {
+                "model": remover.model,
+                "zero_fraction": remover.zero_fraction,
+                "block_size": remover.block_size,
+            },
+            "channels": {
+                key: _background_summary(entry, background[..., index])
+                for index, (key, entry) in enumerate(zip(CHANNEL_KEYS, info["channels"]))
+            },
+        }
+    if normalize:
         if normalization_bit_depth is None:
-            if source_depth is None:
-                raise ImageValidationError("Choose 8- or 16-bit acquisition depth for floating-point raw counts.")
             bit_depth = source_depth
             bit_depth_source = "auto"
         else:
@@ -370,17 +488,17 @@ def prepare_reference_channels(
 
         from proticelli.data import ImageNormalizer
 
-        four_channel = np.zeros(array.shape[:2] + (4,), dtype=array.dtype)
-        four_channel[..., 0] = array[..., 0]
-        four_channel[..., 2] = array[..., 1]
-        four_channel[..., 3] = array[..., 2]
+        four_channel = np.zeros(part.shape[:2] + (4,), dtype=part.dtype)
+        four_channel[..., 0] = part[..., 0]
+        four_channel[..., 2] = part[..., 1]
+        four_channel[..., 3] = part[..., 2]
         normalizer = ImageNormalizer(bit_depth=bit_depth)
         normalized_four, gains = normalizer.transform(four_channel, return_gains=True)
-        array = np.ascontiguousarray(normalized_four[..., [0, 2, 3]])
+        part = normalized_four[..., [0, 2, 3]]
         normalization = {
             "applied": True,
             "method": "ImageNormalizer",
-            "stage": "after_crop",
+            "stage": "before_resampling",
             "bit_depth": bit_depth,
             "bit_depth_source": bit_depth_source,
             "parameters": {
@@ -398,9 +516,32 @@ def prepare_reference_channels(
             },
             "output_range": [-1.0, 1.0],
         }
+
+    if resampling:
+        # One plane at a time, keeping only the window of each. Pixels outside the region cannot reach the window,
+        # so they keep their raw values.
+        pieces = []
+        for index, plane in enumerate(planes):
+            if part is not None:
+                plane = plane.astype(np.float32)
+                plane[region] = part[..., index]
+            resampled = resampler.transform(plane[..., np.newaxis], xy_resolution=float(pixel_size_um))
+            pieces.append(resampled[..., 0][window].copy())
+    elif part is not None:
+        pieces = [part[..., index] for index in range(len(planes))]  # the region is the window
+    else:
+        pieces = [plane[window] for plane in planes]
+    pad_value = -1.0 if normalize else 0.0
+    cropped = []
+    for piece in pieces:
+        canvas = np.full((MODEL_IMAGE_SIZE, MODEL_IMAGE_SIZE), pad_value, dtype=piece.dtype)
+        canvas[target] = piece
+        cropped.append(canvas)
+    array = np.ascontiguousarray(np.stack(cropped, axis=-1))
     manifest = {
         "original_shape": list(original_shape),
-        "resampled": bool(resample),
+        "source_bit_depth": source_depth,
+        "resampled": bool(resampling),
         "source_pixel_size_um": float(pixel_size_um),
         "effective_pixel_size_um": effective_pixel_size,
         "shape_before_crop": list(transformed_shape),
@@ -411,6 +552,9 @@ def prepare_reference_channels(
             "height": MODEL_IMAGE_SIZE,
             "padding": padding,
         },
+        # The source pixels background removal and normalization use (half-open bounds, source pixel size).
+        "source_region": {"x0": region_x0, "y0": region_y0, "x1": region_x1, "y1": region_y1},
+        "background_removal": background_removal,
         "normalization": normalization,
     }
     return array, manifest

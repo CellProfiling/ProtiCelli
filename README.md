@@ -20,7 +20,8 @@ code.
 
 - **Prepare your images:** import TIFF/OME-TIFF, PNG, JPEG and other common
   formats; map MT, nucleus and ER channels; drag a 512 × 512 crop window;
-  optionally resample and apply ProtiCelli normalization after cropping.
+  optionally remove the background, apply ProtiCelli normalization and
+  resample, in the order of the Python pipeline.
 - **Simulate protein staining:** choose a target protein and an optional
   cell-line condition. The defaults are unconditional cell line, one ensemble
   member, and float32 compute; sampling details are configurable.
@@ -227,15 +228,40 @@ recommended when quantitative intensities matter because JPEG is lossy.
 Animated or multi-frame non-TIFF images are rejected; use TIFF for image stacks.
 After mapping, a composite field-of-view preview provides a draggable, fixed
 512 × 512 checkpoint window. The window can extend past large, native-size, or
-smaller source images; out-of-bounds regions receive zero padding. Optional
-pixel-size resampling, crop coordinates, and per-edge padding are recorded in
-the input and export manifests. After choosing the crop, **Normalize cropped
-image with ProtiCelli** optionally applies the package's `ImageNormalizer` to a
-temporary `[microtubules, protein=0, nucleus, ER]` stack, then retains the three
+smaller source images; out-of-bounds regions are padded (with 0, or with -1
+once normalized). The window starts centered as `center_crop_or_pad` centers
+an image. Optional pixel-size resampling uses the package's
+`ResolutionResampler`, which leaves pixel sizes within 0.001 µm/px of
+0.1067 µm/px unchanged. Whether the image was resampled, the crop coordinates
+and the per-edge padding are recorded in the input and export manifests.
+After choosing the crop, **Remove background from cropped image** optionally
+applies the package's
+[`BackgroundRemover`](#backgroundremover--remove-the-background), and
+**Normalize cropped image with ProtiCelli** the package's `ImageNormalizer`,
+in that order and as in the Python pipeline: on the source pixels the
+512 × 512 window draws on, at the image's own pixel size, before resampling
+and padding. When the whole image lies inside the window these are all its
+pixels, and with the window centered the prepared input equals the Python
+pipeline's. On a larger field they are the window's area plus a margin of a
+few pixels that resampling can read (`source_region` in the input manifest).
+The padding stays out of both steps, so it neither enters the background
+estimate nor sizes its blocks, and does not shift the normalization gains.
+The remover's settings and, per channel, the median of the background surface
+subtracted, the chosen background shape, the first estimate's level and noise
+width, and any final-check adjustment are recorded in the input and export
+manifests. Normalization runs on a temporary
+`[microtubules, protein=0, nucleus, ER]` stack, then retains the three
 reference channels. Bit depth can be auto-detected or fixed to 8/16-bit. The
 normalizer parameters, effective bit depth, four channel gains, and output
 range are recorded in the input and export manifests. This scientific
 preprocessing changes the model input and is separate from display-only LUTs.
+Without normalization, the mapped planes must be all uint8, all uint16 or all
+floating point. Count planes are then read at inference as raw counts of their
+bit depth, including after resampling or background removal
+(`source_bit_depth` in the input manifest; the export manifest's
+`conditioning` records the `input_range` and `bit_depth` used). Other integer
+types, mixed bit depths, or counts mixed with floats need normalization with a
+chosen bit depth.
 The original direct 3-channel `[microtubules, nucleus, ER]`
 and 4-channel `[microtubules, protein, nucleus, ER]` upload API remains
 available. Viewer brightness, contrast, min/max windows, visibility, and
@@ -382,6 +408,16 @@ stack = ChannelAssembler(has_protein=True).transform({
 
 ### 3. Normalize images
 
+**Background first (optional).** The model was trained on crops whose background is exactly black. If the space between cells is grey or uneven (camera offset, out-of-focus haze, uneven illumination, vignetting), remove it from the raw counts before normalizing. Channels that are already black (at least 1% exact zeros) come back unchanged:
+
+```python
+from proticelli.data import BackgroundRemover
+
+clean = BackgroundRemover().transform(stack)   # raw counts in, float32 counts out
+```
+
+Run it on the raw counts of the single-cell crop you give the model, at the crop's own pixel size before resampling (step 4), as the GUI does: removed after resampling, more background stays behind (in our tests on real crops enlarged 1.5×, a median 34% of it instead of 5%). Then normalize `clean` with `ImageNormalizer` instead of `stack`, and pad last (`center_crop_or_pad`, step 4), as the GUI does. If your crop is already zero-padded, run both on the unpadded part as its own array: counted in, the padding's exact zeros make the channels count as already black and lower the normalization percentiles, and masking it with `valid` still sizes the blocks from the whole canvas (see **Tiles** under Limits). `clean` is float32 counts, so do not pass it to prediction or training with `input_range="auto"`, which reads float values above 1 as already normalized. See [`BackgroundRemover`](#backgroundremover--remove-the-background).
+
 The model consumes conditioning on a nominal `[-1, 1]` scale. Use `ImageNormalizer` on raw stacks,
 then pass `input_range="normalized"` to prediction so an all-positive normalized
 image is preserved. The four-channel order is always
@@ -428,14 +464,16 @@ ready = resampler.transform(norm, xy_resolution=0.0707)
 If your images are already at 0.1067 µm/px this step is a no-op and can be skipped. The full end-to-end preprocessing pipeline reads:
 
 ```python
-from proticelli.data import ChannelAssembler, ImageNormalizer, ResolutionResampler, center_crop_or_pad
+from proticelli.data import (BackgroundRemover, ChannelAssembler, ImageNormalizer,
+                             ResolutionResampler, center_crop_or_pad)
 
 stack = ChannelAssembler(has_protein=False).transform({
     "microtubules": "mt.tif",
     "nucleus":      "nucleus.tif",
     "er":           "er.tif",
 })
-norm  = ImageNormalizer(bit_depth=16).transform(stack)
+clean = BackgroundRemover().transform(stack)  # optional; leaves already-black channels unchanged
+norm  = ImageNormalizer(bit_depth=16).transform(clean)
 resampled = ResolutionResampler().transform(norm, xy_resolution=0.0707)
 ready = center_crop_or_pad(resampled)  # 512x512; normalized background is -1
 ```
@@ -858,6 +896,61 @@ Each dict value accepts a file path **or** a numpy array. Files saved as `(1, H,
 
 ---
 
+### `BackgroundRemover` — Remove the background
+
+```python
+from proticelli.data import BackgroundRemover
+
+remover = BackgroundRemover()
+clean = remover.transform(stack)               # float32, same shape, background removed, clamped at 0
+background, info = remover.estimate(stack)     # the background it would remove, and diagnostics
+info["channels"][0]["model"]                   # "constant", "plane", "quadratic", "mesh", "black", "scarce_p2", ...
+```
+
+How it works, per image:
+
+- **Background is where no channel has signal.** Cells are detected in all channels at once, so cytoplasm that is dim in one stain is not mistaken for background when another stain shows the cell.
+- **Level and noise come from those pixels only**, giving the background mean rather than a low percentile.
+- **The shape is chosen by the data:** constant, plane, quadratic or a smooth mesh, by spatial cross-validation. A shape with more freedom is used only where background covers enough of the field.
+- **Bounds against over-subtraction.** The background is capped at the background actually observed. If coherent regions lie clearly below the estimate, it is lowered: where those regions are gaps between confluent cells, the background is re-estimated from the gaps. With no usable background visible (almost none, or only cell texture), the channel's 2nd percentile is used.
+- **Already-black channels are left alone.** A channel with at least 1% exact zeros has had its background removed upstream, as in ProtiCelli's training crops, so an all-zero protein placeholder stays zero.
+
+The output never exceeds the input cast to float32. Apply it to raw counts before `ImageNormalizer`; it rejects negative input, so it cannot be applied to `[-1, 1]` images by mistake.
+
+**Limits.** These cases err low, leaving some background rather than removing signal, unless noted:
+
+- **Fine background structure.** Background structure only a few cells wide, such as a compact glow, cannot be told from cells and is partly left in place. The same holds for strong curvature on fields only a few blocks wide or at very high counts, and for a strong illumination peak that no surface fits (much of the peak can remain). Dark background structure finer than the blocks, such as a field-stop edge or a dust shadow that belongs to the background, errs high there instead (over-subtracted by about 1 to 7 noise widths, depending on its depth). A smaller `block_size` follows finer structure, but keep blocks larger than the cells: with blocks about the size of a cell, confluent fields are no longer recognized and can be heavily over-subtracted.
+- **Processed images.** Detection assumes pixel noise that is independent between pixels, as in raw camera counts. Resampled (especially cubic or Lanczos), deconvolved or denoised images get lower estimates; ringing can lower them substantially.
+- **Dark debris** below the background can pull the estimate down around it, or across the field if it covers more than about 1% of the field.
+- **Tiles.** Estimate each tile of a stitched field as its own array. Marking a tile with `valid` inside a larger canvas sizes the blocks from the canvas and can leave the tile without a fitted surface.
+- **Crops filled with cells.** Here the background is estimated from the gaps between cells. Where gaps are few (only a few small gaps, or few gaps near the crop's corners and edges over uneven illumination), it can stay over-subtracted locally, by an amount that grows with the cells' brightness (a few noise widths in tests). A weakly stained channel whose own gaps are too few to resolve can likewise stay slightly high. On 512 × 512 crops with a known background, where cells covered about three quarters of the crop, up to 10% of the cell signal was removed beyond the true background (95th percentile), more for very dim cells whose signal is close to the noise. Where the cells themselves form a smooth layer with no visible gaps, that layer can be taken for background and removed (in one synthetic test, by up to 1.5 times the true background). Both remove too much rather than too little. When almost no background is visible, the channel's 2nd percentile is used instead: on HPA field tiles at about 75% cell cover the median error was about 20% of the true background's maximum (observed after the benchmark's rules had been fixed, so outside its pre-set comparison).
+- **Gradients on sparse, low-noise fields.** When a constant or plane is too stiff for the background (a curved or strong gradient), the parts of the field where the background dips can lie clearly below it and pass for gaps between confluent cells. The background is then re-estimated from them, often as a flat level, which leaves 20 to 50% of the gradient in place. The channel's info then shows `adjustment == "refit_below"`, with the first shape in `initial_model`.
+
+**How well it works.** We tested it on 3,360 channel images with a known background. The data were real HPA cells with added offsets, gradients, vignetting, haze or glow, plus Poisson and camera noise, at bright and dim signal, as integer and float counts. On the images with added background, its background error was less than half that of a 2nd-percentile subtraction (median 3% against 8% of the cells' 99th-percentile intensity). After normalization, its images also agreed better with the ideal ones: Pearson r was at least 0.74 in 90% of images, against 0.58. Images with a clean black background were left unchanged in 96% of cases. On 512 × 512 crops (87 crops of 11 image types: real cell content with its floor removed, plus haze and a known added background, at about 40% and 75% cell cover), the median background error was 0.3% of the true background's maximum, against 28% for a 2nd-percentile subtraction. This is a different scale from the figures above, which are shares of the cells' intensity, so the two are not directly comparable.
+
+We also checked what matters downstream, with rules fixed before the run: ProtiCelli's predictions on five real datasets (HPA, KOLF, a hazy widefield platform, and confocal Caco-2 z-slices and maximum projections; 2,600 generations). Compared with no background removal and with a 2nd-percentile subtraction, the agreement of the predicted with the real protein stain (Pearson r) never dropped meaningfully on any dataset: the 95% lower bound of the median change was -0.006 or higher everywhere. On these datasets, background removal changed predictions very little.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model` | `str` | `"auto"` | Background shape: `"auto"`, `"constant"`, `"plane"`, `"quadratic"` or `"mesh"`. `"auto"` picks the simplest shape that predicts held-out background clearly better. A requested surface is used only where background covers enough of the field; otherwise the channel gets a constant. |
+| `channels` | sequence of `int` or `None` | `None` | Channels to correct; `None` corrects all. Cells are detected jointly in the selected channels. |
+| `zero_fraction` | `float` | `0.01` | Share of exact zeros from which a channel counts as already black and is left unchanged. |
+| `block_size` | `int` or `None` | `None` | Block size in pixels for the background mesh and the local bounds; `None` uses the shorter image side / 8, at least 32. Keep blocks larger than the cells. |
+
+`transform(X, valid=None, return_background=False)` and `estimate(X, valid=None)`
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `X` | `np.ndarray` | *required* | Raw counts, single image `[H, W, C]` or batch `[N, H, W, C]`; finite and nonnegative. Each image is estimated on its own. |
+| `valid` | `np.ndarray` or `None` | `None` | Boolean `[H, W]` (shared across a batch) or `[N, H, W]` mask of pixels allowed into the estimate, e.g. `False` on padding. Removal still applies to every pixel. Mark zero padding here: otherwise 1% or more padding makes the channel count as already black. |
+| `return_background` | `bool` | `False` | `transform` only: also return the removed background, same shape as `X`. |
+
+`estimate` returns the background and, per image (a list of dicts for a batch), a dict with `channels` and `background_mask` (`[H, W]`, the pixels used as background). Each `channels` entry holds `model` (`"constant"`, `"plane"`, `"quadratic"`, `"mesh"`; `"black"` = left unchanged; `"skipped"` = not selected; `"scarce_p2"` = no usable background, 2nd percentile used; `"empty"` = no valid pixel), the background `level` and noise width `sigma`, `background_fraction`, and the diagnostics `capped_fraction`, `anchor_shift`, `below_fraction` and `adjustment` (`None`, `"refit_below"` or `"lowered_locally"`). After `"refit_below"`, `model` is the re-estimated shape and `initial_model` the first one; `level`, `sigma`, `capped_fraction`, `anchor_shift` and `background_mask` describe the estimate before that final check. Entries of `"black"`, `"skipped"`, `"empty"` and `"scarce_p2"` channels carry only `model`, `level`, `sigma` and `background_fraction` (`"scarce_p2"` also `texture_ratio`). Results are deterministic for a given image and channel order; reordering the channels can change them, in a weak channel by up to a few noise widths. Drop `background_mask` before saving the info as JSON.
+
+Run it on the single-cell crop the model will see, at its own pixel size before resampling and padding, as the GUI does with the source pixels of its 512 × 512 window. A crop mostly filled with cells leaves few gaps to estimate from; see **Crops filled with cells** under Limits.
+
+---
+
 ### `ImageNormalizer` — Normalize to `[-1, 1]`
 
 This is the current preprocessing option for new raw images; it uses the
@@ -1041,7 +1134,8 @@ proticelli-repo/
 │   │   ├── config.py         # EDMConfig dataclass
 │   │   └── default_config.py # Training argparse config & EDM constants
 │   ├── data/
-│   │   ├── preprocessing.py  # ChannelAssembler, ImageNormalizer, ResolutionResampler
+│   │   ├── preprocessing.py  # ChannelAssembler, BackgroundRemover, ImageNormalizer, ResolutionResampler
+│   │   ├── background.py     # Background estimation used by BackgroundRemover
 │   │   ├── antibody_map.pkl  # Protein label vocabulary
 │   │   └── cell_line_map.pkl # Cell line label vocabulary
 │   ├── models/

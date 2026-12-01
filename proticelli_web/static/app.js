@@ -89,6 +89,7 @@
     centerCrop: $("#centerCrop"),
     uploadPixelSize: $("#uploadPixelSize"),
     uploadResample: $("#uploadResample"),
+    uploadRemoveBackground: $("#uploadRemoveBackground"),
     uploadNormalize: $("#uploadNormalize"),
     normalizationBitDepth: $("#normalizationBitDepth"),
     prepareInput: $("#prepareInput"),
@@ -498,8 +499,13 @@
     loaded.forEach((layer) => state.layers.set(layer.key, layer));
     state.activeLayer = "microtubules";
     elements.inputName.textContent = record.name;
-    const normalized = Boolean(record.preprocessing?.normalization?.applied);
-    elements.inputMeta.textContent = `${record.shape[1]} × ${record.shape[0]} · ${record.dtype}${normalized ? " · ProtiCelli normalized" : ""} · SHA ${record.sha256.slice(0, 8)}`;
+    elements.inputMeta.textContent = [
+      `${record.shape[1]} × ${record.shape[0]}`,
+      record.dtype,
+      record.preprocessing?.background_removal?.applied ? "background removed" : null,
+      record.preprocessing?.normalization?.applied ? "ProtiCelli normalized" : null,
+      `SHA ${record.sha256.slice(0, 8)}`,
+    ].filter(Boolean).join(" · ");
     elements.openUpload.classList.add("loaded");
     $(".input-icon", elements.openUpload).textContent = "✓";
     elements.pixelType.textContent = record.dtype;
@@ -546,13 +552,21 @@
   function cropTargetShape(sourceWidth, sourceHeight) {
     const pixelSize = Number(elements.uploadPixelSize.value);
     const nativePixelSize = state.config?.native_pixel_size_um || 0.1067;
-    const scale = elements.uploadResample.checked && Number.isFinite(pixelSize) && pixelSize > 0
+    // ResolutionResampler leaves pixel sizes within np.isclose(atol=1e-3) of native unchanged; so does the server.
+    const nearNative = Math.abs(pixelSize - nativePixelSize) <= 1e-3 + 1e-5 * nativePixelSize;
+    const scale = elements.uploadResample.checked && Number.isFinite(pixelSize) && pixelSize > 0 && !nearNative
       ? pixelSize / nativePixelSize
       : 1;
     return {
-      width: Math.max(1, Math.round(sourceWidth * scale)),
-      height: Math.max(1, Math.round(sourceHeight * scale)),
+      width: Math.max(1, roundHalfToEven(sourceWidth * scale)),
+      height: Math.max(1, roundHalfToEven(sourceHeight * scale)),
     };
+  }
+
+  function roundHalfToEven(value) {
+    // Python's round(), which the server and ResolutionResampler use; Math.round would take 150.5 to 151, not 150.
+    const nearest = Math.round(value);
+    return Math.abs(nearest - value) === 0.5 && nearest % 2 !== 0 ? nearest - 1 : nearest;
   }
 
   function clampCropWindow() {
@@ -561,9 +575,14 @@
     state.crop.y = Math.max(-half, Math.min(state.crop.targetHeight - half, Math.round(state.crop.y)));
   }
 
+  function centeredOffset(length) {
+    // As center_crop_or_pad (and the server's default): an odd margin puts its extra pixel after the image.
+    return length >= 512 ? Math.floor((length - 512) / 2) : -Math.floor((512 - length) / 2);
+  }
+
   function centerCropWindow() {
-    state.crop.x = Math.floor((state.crop.targetWidth - 512) / 2);
-    state.crop.y = Math.floor((state.crop.targetHeight - 512) / 2);
+    state.crop.x = centeredOffset(state.crop.targetWidth);
+    state.crop.y = centeredOffset(state.crop.targetHeight);
     clampCropWindow();
     drawCropSelector();
   }
@@ -803,6 +822,7 @@
           resample: elements.uploadResample.checked,
           crop_x: state.crop.x,
           crop_y: state.crop.y,
+          remove_background: elements.uploadRemoveBackground.checked,
           normalize: elements.uploadNormalize.checked,
           normalization_bit_depth: elements.uploadNormalize.checked && elements.normalizationBitDepth.value !== "auto"
             ? Number(elements.normalizationBitDepth.value)
@@ -812,9 +832,12 @@
       await setInput(record);
       elements.pixelSizeInput.value = record.preprocessing?.effective_pixel_size_um || elements.uploadPixelSize.value;
       elements.uploadDialog.close();
-      notify(record.preprocessing?.normalization?.applied
-        ? "Mapped channels are cropped and ProtiCelli-normalized"
-        : "Mapped landmark channels are ready");
+      const removed = Boolean(record.preprocessing?.background_removal?.applied);
+      const normalized = Boolean(record.preprocessing?.normalization?.applied);
+      notify(removed && normalized ? "Mapped channels are cropped, background-removed and ProtiCelli-normalized"
+        : removed ? "Mapped channels are cropped and background-removed"
+          : normalized ? "Mapped channels are cropped and ProtiCelli-normalized"
+            : "Mapped landmark channels are ready");
     } catch (error) {
       elements.uploadStatus.classList.add("error");
       elements.uploadStatus.textContent = error.message;

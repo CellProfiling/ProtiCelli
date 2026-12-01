@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+from scipy import ndimage
 
 from proticelli_web.imaging import (
     ImageValidationError,
@@ -23,6 +24,19 @@ from proticelli_web.imaging import (
     scalar_statistics,
     suggest_channel_role,
 )
+
+ROLES = ("microtubules", "nucleus", "er")
+
+
+def offset_cells(size, offset=300, signal=2000, seed=0):
+    """Return uint16 Poisson planes (flat offset plus four disc cells, all channels) and the cell mask."""
+    yy, xx = np.mgrid[:size, :size]
+    cells = np.zeros((size, size), bool)
+    for fy, fx in ((0.3, 0.3), (0.3, 0.7), (0.7, 0.35), (0.65, 0.7)):
+        cells |= (yy - fy * size) ** 2 + (xx - fx * size) ** 2 < (0.09 * size) ** 2
+    rng = np.random.default_rng(seed)
+    planes = {role: rng.poisson(offset + signal * cells).astype(np.uint16) for role in ROLES}
+    return planes, cells
 
 
 class WebImagingTests(unittest.TestCase):
@@ -125,6 +139,88 @@ class WebImagingTests(unittest.TestCase):
         self.assertFalse(manifest["resampled"])
         self.assertEqual(float(prepared[0, 0, 0]), 94.0)
 
+    def test_manifest_records_the_source_bit_depth_through_resampling(self):
+        # Resampling makes float32 of any input, so the acquisition depth must come from the mapped planes:
+        # 8 or 16 for uint8/uint16 planes (in either byte order), and None for floating-point planes.
+        cases = [((np.uint8,) * 3, 8), ((np.uint16,) * 3, 16), ((">u2",) * 3, 16), ((np.float32,) * 3, None)]
+        for dtypes, depth in cases:
+            channels = {key: np.full((300, 300), 40, dtype=dtype)
+                        for key, dtype in zip(("microtubules", "nucleus", "er"), dtypes)}
+            for resample in (False, True):
+                with self.subTest(dtypes=[np.dtype(d).name for d in dtypes], resample=resample):
+                    prepared, manifest = prepare_reference_channels(channels, pixel_size_um=0.08, resample=resample)
+                    self.assertEqual(manifest["source_bit_depth"], depth)
+                    if resample:
+                        self.assertEqual(prepared.dtype, np.float32)
+
+    def test_planes_need_normalization_unless_all_of_one_kind(self):
+        # Without normalization inference reads all planes one way: raw counts of one 8/16-bit depth, or floats.
+        # Signed or 32-bit counts have no such reading, an 8-bit plane among 16-bit ones would read as nearly
+        # black, and counts mixed with floats would reach inference as float32 counts read as already normalized.
+        # They are refused up front, with or without resampling; with normalization at a chosen depth they are
+        # accepted (the recorded source depth is then only provenance).
+        cases = [((np.int16,) * 3, None), ((np.int32,) * 3, None), ((np.uint32,) * 3, None),
+                 ((np.uint16, np.int16, np.uint16), None), ((np.uint16, np.float32, np.uint16), None),
+                 ((np.uint8, np.float64, np.float64), None), ((np.uint8, np.uint16, np.uint8), 16)]
+        for dtypes, depth in cases:
+            channels = {key: np.full((300, 300), 40, dtype=dtype)
+                        for key, dtype in zip(("microtubules", "nucleus", "er"), dtypes)}
+            for resample in (False, True):
+                with self.subTest(dtypes=[np.dtype(d).name for d in dtypes], resample=resample):
+                    with self.assertRaisesRegex(ImageValidationError, "normalization"):
+                        prepare_reference_channels(channels, pixel_size_um=0.08, resample=resample)
+                    prepared, manifest = prepare_reference_channels(
+                        channels, pixel_size_um=0.08, resample=resample, normalize=True, normalization_bit_depth=16)
+                    self.assertTrue(manifest["normalization"]["applied"])
+                    self.assertEqual(manifest["source_bit_depth"], depth)
+                    self.assertLessEqual(float(np.abs(prepared).max()), 1.0)
+
+    def test_background_removal_on_the_crop_removes_the_offset_and_keeps_the_cells(self):
+        # 512 px planes at the native pixel size: the crop is the whole image. A 300-count offset (Poisson width
+        # about 17) must be gone between the cells, the cells must keep their 2000 extra counts, and the manifest
+        # must record the per-channel estimate. With the option off the crop is unchanged raw counts.
+        planes, cells = offset_cells(512)
+        prepared, manifest = prepare_reference_channels(planes, pixel_size_um=0.1067, resample=False,
+                                                        remove_background=True)
+        removal = manifest["background_removal"]
+        self.assertTrue(removal["applied"])
+        self.assertEqual(removal["parameters"], {"model": "auto", "zero_fraction": 0.01, "block_size": None})
+        self.assertEqual(list(removal["channels"]), list(ROLES))
+        gaps = ~ndimage.binary_dilation(cells, iterations=3)
+        for index, role in enumerate(ROLES):
+            with self.subTest(role=role):
+                self.assertLess(float(np.median(prepared[..., index][gaps])), 0.5 * np.sqrt(300))
+                self.assertLess(abs(float(prepared[..., index][cells].mean()) - 2000), 0.02 * 2000)
+                self.assertLess(abs(removal["channels"][role]["level"] - 300), 10)
+                self.assertLess(abs(removal["channels"][role]["removed_median"] - 300), 10)
+                self.assertIn(removal["channels"][role]["model"], ("constant", "plane", "quadratic", "mesh"))
+        unchanged, manifest = prepare_reference_channels(planes, pixel_size_um=0.1067, resample=False)
+        self.assertFalse(manifest["background_removal"]["applied"])
+        np.testing.assert_array_equal(unchanged, np.stack([planes[role] for role in ROLES], -1))
+
+    def test_background_removal_ignores_the_zero_padding_of_small_images(self):
+        # A 300 px image centred in the 512 canvas is about two thirds zero padding. Counted in, those exact zeros
+        # would mark every channel as already black and nothing would be removed; excluded, the offset is removed
+        # inside the image and the padding stays 0.
+        planes, cells = offset_cells(300)
+        prepared, manifest = prepare_reference_channels(planes, pixel_size_um=0.1067, resample=False,
+                                                        remove_background=True)
+        pad = manifest["crop"]["padding"]
+        inside = (slice(pad["top"], 512 - pad["bottom"]), slice(pad["left"], 512 - pad["right"]))
+        outside = np.ones((512, 512), bool)
+        outside[inside] = False
+        gaps = ~ndimage.binary_dilation(cells, iterations=3)
+        for index, role in enumerate(ROLES):
+            with self.subTest(role=role):
+                self.assertNotEqual(manifest["background_removal"]["channels"][role]["model"], "black")
+                self.assertLess(float(np.median(prepared[inside + (index,)][gaps])), 0.5 * np.sqrt(300))
+                self.assertEqual(float(prepared[..., index][outside].max()), 0.0)
+
+    def test_background_removal_refuses_already_normalized_planes(self):
+        normalized = {role: np.full((512, 512), -0.5, np.float32) for role in ROLES}
+        with self.assertRaisesRegex(ImageValidationError, "Background removal expects non-negative"):
+            prepare_reference_channels(normalized, pixel_size_um=0.1067, resample=False, remove_background=True)
+
     def test_small_mapped_planes_are_centered_and_zero_padded(self):
         base = np.ones((200, 300), dtype=np.float32)
         channels = {key: base * (index + 1) for index, key in enumerate(("microtubules", "nucleus", "er"))}
@@ -143,7 +239,7 @@ class WebImagingTests(unittest.TestCase):
         self.assertTrue(np.all(prepared[156:356, 106:406, 0] == 1))
         self.assertEqual(float(prepared[0, 0, 0]), 0.0)
 
-    def test_optional_proticelli_normalization_runs_after_crop_and_records_gains(self):
+    def test_optional_proticelli_normalization_records_stage_and_gains(self):
         base = np.linspace(0, 240, 300 * 400, dtype=np.float32).reshape(300, 400)
         channels = {
             "microtubules": base * 0.45,
@@ -165,7 +261,7 @@ class WebImagingTests(unittest.TestCase):
         self.assertTrue(np.all(prepared[0, 0] == -1.0))
         normalization = manifest["normalization"]
         self.assertTrue(normalization["applied"])
-        self.assertEqual(normalization["stage"], "after_crop")
+        self.assertEqual(normalization["stage"], "before_resampling")
         self.assertEqual(normalization["bit_depth"], 8)
         self.assertEqual(normalization["parameters"]["ref_channel"], 2)
         self.assertEqual(

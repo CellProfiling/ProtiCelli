@@ -62,7 +62,62 @@ class BlockingInferenceEngine:
         raise InterruptedError("Inference cancelled")
 
 
+class RecordingInferenceEngine:
+    """Records the reference and how the service asks inference to read it, then fails the job."""
+
+    name = "recording"
+
+    def __init__(self):
+        self.calls = []
+
+    def generate(self, *, reference, **kwargs):
+        self.calls.append(dict(kwargs, reference=np.array(reference)))
+        raise RuntimeError("recorded")
+
+
 class WebServiceTests(unittest.TestCase):
+    def test_resampled_raw_counts_reach_inference_as_raw_counts(self):
+        # Regression: resampling turns uint16 counts into float32, and input_range="auto" read those floats as
+        # already normalized, so the model was conditioned on values up to the raw count (300 here) instead of
+        # [-1, 1]. Without normalization, the resampled reference must condition the model exactly as the same
+        # counts do without resampling: 300 counts at 16 bit are 2 * 300 / 65535 - 1 by the package's raw rule.
+        import tifffile
+        from proticelli.data.preprocessing import _normalize_image_range
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            inputs = InputStore(root / "inputs")
+            uploads = UploadStore(root / "uploads", inputs)
+            payload = io.BytesIO()
+            tifffile.imwrite(payload, np.full((3, 600, 600), 300, dtype=np.uint16), photometric="minisblack")
+            session = uploads.add_files([("planes.tiff", payload.getvalue())])
+            mapping = {role: {"file_index": 0, "plane_index": index}
+                       for index, role in enumerate(("microtubules", "nucleus", "er"))}
+            engine = RecordingInferenceEngine()
+            manager = JobManager(root / "runs", inputs, engine)
+            try:
+                for iteration, resample in enumerate((False, True)):
+                    record = uploads.assemble(upload_id=session.id, mapping=mapping, pixel_size_um=0.08,
+                                              resample=resample, crop_x=None, crop_y=None)
+                    job = manager.submit(input_id=record.id, protein="TOMM20", cell_line="A-431", num_samples=1,
+                                         num_inference_steps=1, seed=0, pixel_size_um=0.08)
+                    deadline = time.time() + 8
+                    while job["status"] not in {"succeeded", "failed"} and time.time() < deadline:
+                        time.sleep(0.05)
+                        job = manager.public(job["id"])
+                    # This job, not the previous one, must have reached inference.
+                    self.assertEqual(job["error"], "RuntimeError: recorded", "the job did not reach inference")
+                    self.assertEqual(len(engine.calls), iteration + 1)
+                    call = engine.calls[-1]
+                    conditioning = _normalize_image_range(call["reference"], input_range=call["input_range"],
+                                                          bit_depth=call.get("bit_depth"))
+                    with self.subTest(resample=resample):
+                        self.assertEqual(call["reference"].dtype, np.float32 if resample else np.uint16)
+                        np.testing.assert_allclose(conditioning[256, 256], 2 * 300 / 65535 - 1, atol=1e-6)
+                        self.assertLessEqual(float(np.abs(conditioning).max()), 1.0)
+            finally:
+                manager.close()
+
     def test_png_upload_can_be_mapped_cropped_and_padded(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)

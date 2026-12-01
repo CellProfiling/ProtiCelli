@@ -214,6 +214,216 @@ class ChannelAssembler:
 
 
 # ---------------------------------------------------------------------------
+# BackgroundRemover
+# ---------------------------------------------------------------------------
+
+class BackgroundRemover:
+    """Remove the background of raw multi-channel fluorescence images.
+
+    ProtiCelli's training crops have an exactly black background, which
+    ``ImageNormalizer`` maps to -1. Camera offsets, haze, uneven illumination
+    and vignetting leave a grey or uneven floor between cells instead. For
+    each image, this class finds the pixels where no channel has signal, takes
+    each channel's background level and noise from those pixels only, fits a
+    constant, plane, quadratic or mesh surface (chosen by spatial
+    cross-validation), subtracts it and clamps the result at 0, so the output
+    never exceeds the input (after casting to float32). Bounds keep it from
+    subtracting more than the background actually observed. A channel with at
+    least ``zero_fraction`` exact zeros already has a black background and is
+    returned unchanged; an all-zero protein placeholder therefore stays zero.
+    See ``proticelli/data/background.py`` for the algorithm and its limits.
+
+    Apply it to raw counts (0 = no signal) **before** ``ImageNormalizer`` and
+    ``ResolutionResampler``, on the single-cell crop the model will see, at
+    its own pixel size. If the crop is zero-padded,
+    estimate the unpadded part on its own (counted in, the padding's zeros
+    make the channel count as already black; masked with ``valid``, it still
+    sizes the blocks from the whole canvas). A crop mostly filled with cells
+    leaves few gaps to estimate from and can be over-subtracted, by up to
+    about 10 % of the cell signal in tests and more for very dim cells (see the
+    README's limits). The output is float32 counts: normalize it with
+    ``ImageNormalizer`` (not with ``input_range="auto"``, which reads float
+    values above 1 as normalized).
+
+    ``fit`` is a no-op kept for API consistency; the background is estimated
+    per image inside ``transform``.
+
+    Parameters
+    ----------
+    model : {"auto", "constant", "plane", "quadratic", "mesh"}
+        Background shape. ``"auto"`` (default) picks the simplest shape that
+        predicts held-out background regions clearly better. ``"constant"`` is
+        the plain background level. A requested surface is used only where
+        background covers enough of the field to support it; otherwise the
+        channel gets a constant (the lowest background block if the blocks
+        disagree).
+    channels : sequence of int or None
+        Channels to correct. ``None`` (default) corrects every channel.
+        Foreground is detected jointly in the selected channels.
+    zero_fraction : float
+        Share of exact zeros from which a channel counts as already black and
+        is left unchanged. Default ``0.01``.
+    block_size : int or None
+        Block size in pixels of the background mesh and of the local bounds.
+        ``None`` (default) uses the shorter image side / 8, at least 32.
+        Keep blocks larger than the cells, or confluent fields are no longer
+        recognized.
+
+    Examples
+    --------
+    >>> remover = BackgroundRemover()
+    >>> clean = remover.transform(stack)                           # raw counts, [H, W, 4]
+    >>> clean, background = remover.transform(stack, return_background=True)
+    >>> background, info = remover.estimate(stack)                 # info["channels"][c]["model"]
+    >>> norm = ImageNormalizer(bit_depth=16).transform(clean)
+    """
+
+    MODELS = ("auto", "constant", "plane", "quadratic", "mesh")
+
+    def __init__(self, model: str = "auto", channels=None, zero_fraction: float = 0.01,
+                 block_size: int | None = None):
+        if model not in self.MODELS:
+            raise ValueError(f"model must be one of {self.MODELS}")
+        if channels is not None:
+            channels = tuple(channels)
+            if (not channels or any(isinstance(c, bool) or not isinstance(c, (int, np.integer)) or c < 0
+                                    for c in channels) or len(set(channels)) != len(channels)):
+                raise ValueError("channels must be None or distinct nonnegative integers")
+            channels = tuple(int(c) for c in channels)
+        if (isinstance(zero_fraction, bool) or not isinstance(zero_fraction, (int, float, np.integer, np.floating))
+                or not 0 < zero_fraction <= 1):
+            raise ValueError("zero_fraction must be a number in (0, 1]")
+        if block_size is not None and (isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer))
+                                       or block_size < 8):
+            raise ValueError("block_size must be None or an integer >= 8")
+        self.model = model
+        self.channels = channels
+        self.zero_fraction = float(zero_fraction)
+        self.block_size = None if block_size is None else int(block_size)
+
+    def fit(self, X=None, y=None) -> BackgroundRemover:
+        """No-op; returns self for API consistency."""
+        return self
+
+    def estimate(self, X: np.ndarray, valid: np.ndarray | None = None) -> tuple[np.ndarray, dict | list[dict]]:
+        """Estimate the background without removing it.
+
+        Parameters
+        ----------
+        X : np.ndarray
+            Raw counts, single image [H, W, C] or batch [N, H, W, C]. Values
+            must be finite and nonnegative.
+        valid : np.ndarray, optional
+            Boolean [H, W] (shared across a batch) or [N, H, W] mask of the
+            pixels allowed into the estimate, e.g. ``False`` on padding.
+
+        Returns
+        -------
+        background : np.ndarray
+            Float32, same shape as ``X``; 0 in channels that are not corrected.
+        info : dict or list of dict
+            One dict per image (a list for a batch) with ``channels`` and
+            ``background_mask`` ([H, W], the pixels used as background).
+            ``channels`` holds one dict per channel: ``model`` (``"constant"``,
+            ``"plane"``, ``"quadratic"``, ``"mesh"``; ``"black"`` = already
+            black, left unchanged; ``"skipped"`` = not in ``channels``;
+            ``"scarce_p2"`` = no usable background visible, so the channel's
+            2nd percentile was used; ``"empty"`` = no valid pixel), the
+            background ``level`` and noise width ``sigma``,
+            ``background_fraction``, and diagnostics of the bounds and the final
+            check (``capped_fraction``, ``anchor_shift``, ``below_fraction``,
+            ``adjustment``: ``None``, ``"refit_below"`` or ``"lowered_locally"``;
+            after ``"refit_below"``, ``model`` is the re-estimated shape and
+            ``initial_model`` the first one). ``level``, ``sigma``,
+            ``capped_fraction``, ``anchor_shift`` and ``background_mask``
+            describe the consensus estimate before the final check. Entries
+            of ``"black"``, ``"skipped"``, ``"empty"`` and ``"scarce_p2"``
+            channels carry only ``model``, ``level``, ``sigma`` and
+            ``background_fraction`` (``"scarce_p2"`` also
+            ``texture_ratio``). Results are deterministic for a given image
+            and channel order; reordering the channels can change them, in a
+            weak channel by up to a few noise widths, as the dither and
+            sampling streams follow channel order.
+        """
+        from .background import estimate_background
+
+        X, valid, single = self._check(X, valid)
+        n, h, w, c = X.shape
+        selected = list(range(c)) if self.channels is None else list(self.channels)
+        if max(selected) >= c:
+            raise ValueError(f"channels {self.channels} outside the {c}-channel axis")
+        background = np.zeros(X.shape, np.float32)
+        infos = []
+        for i in range(n):
+            chw = np.moveaxis(X[i] if self.channels is None else X[i][..., selected], -1, 0)
+            bg, info = estimate_background(chw, None if valid is None else valid[i], model=self.model,
+                                           zero_fraction=self.zero_fraction, block=self.block_size)
+            background[i][..., selected] = np.moveaxis(bg, 0, -1)
+            share = info["channels"][0]["background_fraction"] if info["channels"] else 0.0
+            entries = [dict(model="skipped", level=0.0, sigma=0.0, background_fraction=share) for _ in range(c)]
+            for ch, entry in zip(selected, info["channels"]):
+                entries[ch] = entry
+            infos.append(dict(channels=entries, background_mask=info["background_mask"]))
+        return (background[0], infos[0]) if single else (background, infos)
+
+    def transform(self, X: np.ndarray, valid: np.ndarray | None = None,
+                  return_background: bool = False) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        """Remove each image's background.
+
+        Parameters
+        ----------
+        X : np.ndarray
+            Raw counts, single image [H, W, C] or batch [N, H, W, C]. Values
+            must be finite and nonnegative. Each image is estimated on its own.
+        valid : np.ndarray, optional
+            Boolean [H, W] (shared across a batch) or [N, H, W] mask of the
+            pixels allowed into the estimate. Removal still applies to
+            every pixel.
+        return_background : bool
+            Also return the removed background (same shape as ``X``).
+
+        Returns
+        -------
+        np.ndarray or tuple of np.ndarray
+            Float32 array of the same shape, nonnegative and ``<=`` the input
+            cast to float32; with ``return_background``, also the background.
+        """
+        background, _ = self.estimate(X, valid)
+        clean = np.subtract(X, background, dtype=np.float32)
+        np.maximum(clean, 0.0, out=clean)
+        return (clean, background) if return_background else clean
+
+    def fit_transform(self, X: np.ndarray, y=None, **kwargs) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        """Fit (no-op) and transform in one step."""
+        return self.transform(X, **kwargs)
+
+    @staticmethod
+    def _check(X, valid):
+        X = np.asarray(X)
+        if (X.ndim not in (3, 4) or min(X.shape) < 1 or X.dtype.kind not in "buif"
+                or not np.isfinite(X).all()):
+            raise ValueError("Expected nonempty finite real HWC or NHWC images")
+        if np.any(X < 0):
+            raise ValueError("Background removal expects raw counts (0 = no signal); "
+                             "found negative values. Do not apply it to normalized [-1, 1] images.")
+        if np.any(X > np.finfo(np.float32).max):
+            raise ValueError("Input intensities exceed float32 range")
+        single = X.ndim == 3
+        X = X[np.newaxis] if single else X
+        n, h, w, _ = X.shape
+        if valid is not None:
+            valid = np.asarray(valid)
+            if valid.dtype != bool:
+                raise ValueError("valid must be a boolean mask")
+            if valid.shape == (h, w):
+                valid = np.broadcast_to(valid, (n, h, w))
+            elif valid.shape != (n, h, w) or single:
+                raise ValueError(f"valid must have shape {(h, w)}"
+                                 + ("" if single else f" or {(n, h, w)}") + f", got {valid.shape}")
+        return X, valid, single
+
+
+# ---------------------------------------------------------------------------
 # ImageNormalizer
 # ---------------------------------------------------------------------------
 

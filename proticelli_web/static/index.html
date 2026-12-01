@@ -199,15 +199,16 @@
         <div class="crop-canvas-wrap" id="cropCanvasWrap">
           <canvas id="cropCanvas" aria-label="Draggable 512 by 512 crop window over the mapped field of view"></canvas>
         </div>
-        <p>Drag the fixed window across the field of view. Areas outside the image are padded with zero-valued pixels.</p>
+        <p>Drag the fixed window across the field of view. Areas outside the image are padded with zero-valued pixels (-1 once normalized).</p>
       </section>
       <div class="preprocess-grid">
         <label class="field" for="uploadPixelSize"><span>Source pixel size (µm/px)</span><input id="uploadPixelSize" type="number" min="0.001" max="100" step="0.0001" value="0.1067"></label>
         <label class="check-field" for="uploadResample"><input id="uploadResample" type="checkbox"><span>Resample to native 0.1067 µm/px</span></label>
+        <label class="check-field full-row" for="uploadRemoveBackground"><input id="uploadRemoveBackground" type="checkbox"><span>Remove background from cropped image</span></label>
         <label class="check-field" for="uploadNormalize"><input id="uploadNormalize" type="checkbox"><span>Normalize cropped image with ProtiCelli</span></label>
         <label class="field" for="normalizationBitDepth"><span>Normalization bit depth</span><select id="normalizationBitDepth" disabled><option value="auto" selected>Auto-detect</option><option value="8">8-bit</option><option value="16">16-bit</option></select></label>
       </div>
-      <p class="normalization-note">Scientific preprocessing · uses ImageNormalizer after crop/padding and records its gains. This changes the model input; it is separate from display brightness and contrast.</p>
+      <p class="normalization-note">Scientific preprocessing · as in the Python pipeline, on the crop's pixels at the image's own pixel size, before resampling and padding: optionally removes the background with BackgroundRemover, then applies ImageNormalizer; the manifests record both steps' settings, the per-channel background estimates and the normalization gains. This changes the model input; it is separate from display brightness and contrast.</p>
       <button class="primary-button" id="prepareInput" type="button">Prepare 512 × 512 input</button>
     </section>
     <div class="dialog-status" id="uploadStatus" role="status"></div>

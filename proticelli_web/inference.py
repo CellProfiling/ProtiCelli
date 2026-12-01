@@ -161,6 +161,7 @@ class InferenceEngine(Protocol):
         cancel_check: Callable[[], bool] | None = None,
         dtype: str = "float32",
         input_range: str = "auto",
+        bit_depth: int | None = None,
     ) -> InferenceOutput: ...
 
 
@@ -206,8 +207,9 @@ class DemoInferenceEngine:
         cancel_check: Callable[[], bool] | None = None,
         dtype: str = "float32",
         input_range: str = "auto",
+        bit_depth: int | None = None,
     ) -> InferenceOutput:
-        del num_inference_steps, dtype
+        del num_inference_steps, dtype, bit_depth  # the demo stretches raw references per channel
         ref = ((np.asarray(reference, dtype=np.float32) + 1) / 2 if input_range == "normalized"
                else normalize_reference_for_demo(reference))
         mt, nucleus, er = (ref[..., index] for index in range(3))
@@ -338,6 +340,7 @@ class RealInferenceEngine:
         cancel_check: Callable[[], bool] | None = None,
         dtype: str = "float32",
         input_range: str = "auto",
+        bit_depth: int | None = None,
     ) -> InferenceOutput:
         self._select_precision(dtype, progress)
         progress(
@@ -358,6 +361,7 @@ class RealInferenceEngine:
             show_progress=False,
             cancel_check=cancel_check,
             input_range=input_range,
+            bit_depth=bit_depth,
         )
         progress(0.90, "Finalizing ensemble statistics")
         if not result.ensembles:
