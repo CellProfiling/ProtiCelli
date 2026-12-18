@@ -123,6 +123,41 @@ class CheckpointRegressionTests(unittest.TestCase):
             loaded = self.model().model
         self.assertEqual(loaded.weight.item(), 3.25)
 
+    def fit_start_weight(self, instance):
+        seen = {}
+
+        def fake_run_finetuning(model, **_kwargs):
+            seen["weight"] = model.model.weight.item()
+
+        with patch("proticelli._training.run_finetuning", fake_run_finetuning):
+            with checkpoint_boundary():
+                instance.fit(str(self.directory), ["a.tiff"], ["P"], output_dir=str(self.directory / "out"))
+        return seen["weight"]
+
+    def test_fine_tuning_starts_from_raw_weights(self):
+        TinyCheckpoint(3.25).save_pretrained(self.directory / "unet")
+        TinyCheckpoint(7.5).save_pretrained(self.directory / "unet_ema")
+        self.assertEqual(self.fit_start_weight(self.model()), 3.25)
+
+    def test_fine_tuning_after_inference_switches_to_raw_weights(self):
+        TinyCheckpoint(3.25).save_pretrained(self.directory / "unet")
+        TinyCheckpoint(7.5).save_pretrained(self.directory / "unet_ema")
+        instance = self.model()
+        with checkpoint_boundary():
+            self.assertEqual(instance.model.weight.item(), 7.5)
+        self.assertEqual(self.fit_start_weight(instance), 3.25)
+
+    def test_fine_tuning_an_ema_only_checkpoint_uses_ema_weights(self):
+        TinyCheckpoint(7.5).save_pretrained(self.directory / "unet_ema")
+        self.assertEqual(self.fit_start_weight(self.model()), 7.5)
+
+    def test_fine_tuning_keeps_a_user_supplied_resident_model(self):
+        TinyCheckpoint(3.25).save_pretrained(self.directory / "unet")
+        TinyCheckpoint(7.5).save_pretrained(self.directory / "unet_ema")
+        instance = self.model()
+        instance._model = TinyCheckpoint(6.75)
+        self.assertEqual(self.fit_start_weight(instance), 6.75)
+
     def test_ema_only_checkpoint_is_loaded_for_public_inference(self):
         TinyCheckpoint(7.5).save_pretrained(self.directory / "unet_ema")
         with checkpoint_boundary():

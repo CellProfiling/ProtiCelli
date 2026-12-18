@@ -236,6 +236,7 @@ class Model:
 
         # Lazy-loaded components
         self._model = None
+        self._loaded_ema_model = None  # the resident DiT when it came from unet_ema/
         self._vae = None
         self._scheduler = None
         self._protein_map: Optional[Dict[str, int]] = None
@@ -772,9 +773,15 @@ class Model:
                 f"({len(protein_names)}) must have the same length."
             )
 
-        # Load EMA weights for training if not already loaded
-        if self._model is None:
-            self._load_model(use_ema=True)
+        # Fine-tuning starts from the raw training weights (unet/). An EMA model
+        # loaded for inference is replaced by them when the checkpoint has them;
+        # unet_ema/ is used only for checkpoints without unet/.
+        if self._model is None or (
+            self._model is getattr(self, "_loaded_ema_model", None)
+            and (self.checkpoint_dir / "unet").is_dir()
+        ):
+            self._model = self._loaded_ema_model = None
+            self._load_model(for_training=True)
 
         run_finetuning(
             model=self,
@@ -965,15 +972,16 @@ class Model:
     #  Internal helpers
     # ------------------------------------------------------------------ #
 
-    def _load_model(self, use_ema=False):
+    def _load_model(self, use_ema=False, for_training=False):
         # Inference uses the EMA weights (unet_ema/) by default; the released
         # checkpoint ships them next to the raw training weights (unet/), which
         # are the fallback. Checkpoints written by save() or fine-tuning record
         # their own choice in proticelli_checkpoint.json, which takes precedence
-        # unless EMA weights are requested explicitly.
-        preferred = "unet_ema"
+        # unless EMA weights are requested explicitly. Fine-tuning prefers the
+        # raw training weights.
+        preferred = "unet" if for_training else "unet_ema"
         metadata_path = self.checkpoint_dir / "proticelli_checkpoint.json"
-        if not use_ema and metadata_path.is_file():
+        if not use_ema and not for_training and metadata_path.is_file():
             with metadata_path.open(encoding="utf-8") as handle:
                 preferred = json.load(handle).get("inference_subfolder", preferred)
             if preferred not in ("unet", "unet_ema"):
@@ -1005,6 +1013,7 @@ class Model:
         self._model.to(self.device, dtype=self.dtype)
         self._model.eval()
         self._model.requires_grad_(False)
+        self._loaded_ema_model = self._model if subfolder == "unet_ema" else None
 
     def _load_vae(self):
         from diffusers import AutoencoderKL

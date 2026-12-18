@@ -768,9 +768,10 @@ Filenames follow the pattern `{prefix}_{index}_{cell_line}_cell_{protein}.tif`.
 
 ### `model.fit(...)` — Fine-tuning
 
-Uses the resident model if already loaded; otherwise prefers available EMA
-weights as the starting point. Raw training weights and optional EMA inference
-weights are exported separately.
+Starts from the raw training weights (`unet`). An EMA model already loaded for
+inference is replaced by them; `unet_ema` is used only when the checkpoint has
+no `unet`. Any other resident model is fine-tuned as is. Raw training weights
+and optional EMA inference weights are exported separately.
 
 ```python
 model.fit(
@@ -1151,8 +1152,8 @@ proticelli-repo/
 │       ├── edm_utils.py
 │       └── logging_utils.py
 ├── checkpoint/               # Downloaded model weights
-│   ├── unet/                 # Raw training weights (inference fallback)
-│   └── unet_ema/             # EMA weights (used for inference and fine-tuning)
+│   ├── unet/                 # Raw training weights (used for fine-tuning)
+│   └── unet_ema/             # EMA weights (used for inference)
 └── vae/                      # Downloaded VAE weights
 ```
 
