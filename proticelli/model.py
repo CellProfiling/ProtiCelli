@@ -966,7 +966,12 @@ class Model:
     # ------------------------------------------------------------------ #
 
     def _load_model(self, use_ema=False):
-        preferred = "unet_ema" if use_ema else "unet"
+        # Inference uses the EMA weights (unet_ema/) by default; the released
+        # checkpoint ships them next to the raw training weights (unet/), which
+        # are the fallback. Checkpoints written by save() or fine-tuning record
+        # their own choice in proticelli_checkpoint.json, which takes precedence
+        # unless EMA weights are requested explicitly.
+        preferred = "unet_ema"
         metadata_path = self.checkpoint_dir / "proticelli_checkpoint.json"
         if not use_ema and metadata_path.is_file():
             with metadata_path.open(encoding="utf-8") as handle:

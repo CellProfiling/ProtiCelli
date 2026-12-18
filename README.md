@@ -607,9 +607,11 @@ model.summary()             # str — human-readable model summary (params, voca
 
 ### `model.predict(...)` — Inference
 
-Loads `unet` or `unet_ema`; both are not required. Legacy checkpoints prefer
-`unet` when both exist. New fine-tuning exports record whether EMA should be
-used in `proticelli_checkpoint.json`. Missing weights raise an error; inference
+Loads `unet_ema` (EMA weights) or `unet` (raw training weights); both are not
+required. When both exist, checkpoints without `proticelli_checkpoint.json`,
+including the released checkpoint, use `unet_ema`. Models written by
+`model.save(...)` and fine-tuning exports record which weights to use in
+`proticelli_checkpoint.json`. Missing weights raise an error; inference
 never silently initializes random weights. Explicit label-map arguments take
 precedence, followed by checkpoint-local maps and then bundled defaults.
 
@@ -1149,8 +1151,8 @@ proticelli-repo/
 │       ├── edm_utils.py
 │       └── logging_utils.py
 ├── checkpoint/               # Downloaded model weights
-│   ├── unet/                 # Ordinary weights (used for inference)
-│   └── unet_ema/             # EMA weights (used for fine-tuning)
+│   ├── unet/                 # Raw training weights (inference fallback)
+│   └── unet_ema/             # EMA weights (used for inference and fine-tuning)
 └── vae/                      # Downloaded VAE weights
 ```
 
