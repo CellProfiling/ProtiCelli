@@ -607,9 +607,11 @@ model.summary()             # str — human-readable model summary (params, voca
 
 ### `model.predict(...)` — Inference
 
-Loads `unet` or `unet_ema`; both are not required. Legacy checkpoints prefer
-`unet` when both exist. New fine-tuning exports record whether EMA should be
-used in `proticelli_checkpoint.json`. Missing weights raise an error; inference
+Loads `unet_ema` (EMA weights) or `unet` (raw training weights); both are not
+required. When both exist, checkpoints without `proticelli_checkpoint.json`,
+including the released checkpoint, use `unet_ema`. Models written by
+`model.save(...)` and fine-tuning exports record which weights to use in
+`proticelli_checkpoint.json`. Missing weights raise an error; inference
 never silently initializes random weights. Explicit label-map arguments take
 precedence, followed by checkpoint-local maps and then bundled defaults.
 
@@ -766,9 +768,10 @@ Filenames follow the pattern `{prefix}_{index}_{cell_line}_cell_{protein}.tif`.
 
 ### `model.fit(...)` — Fine-tuning
 
-Uses the resident model if already loaded; otherwise prefers available EMA
-weights as the starting point. Raw training weights and optional EMA inference
-weights are exported separately.
+Starts from the raw training weights (`unet`). An EMA model already loaded for
+inference is replaced by them; `unet_ema` is used only when the checkpoint has
+no `unet`. Any other resident model is fine-tuned as is. Raw training weights
+and optional EMA inference weights are exported separately.
 
 ```python
 model.fit(
@@ -1149,8 +1152,8 @@ proticelli-repo/
 │       ├── edm_utils.py
 │       └── logging_utils.py
 ├── checkpoint/               # Downloaded model weights
-│   ├── unet/                 # Ordinary weights (used for inference)
-│   └── unet_ema/             # EMA weights (used for fine-tuning)
+│   ├── unet/                 # Raw training weights (used for fine-tuning)
+│   └── unet_ema/             # EMA weights (used for inference)
 └── vae/                      # Downloaded VAE weights
 ```
 
